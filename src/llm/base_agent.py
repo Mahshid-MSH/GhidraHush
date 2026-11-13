@@ -19,7 +19,7 @@ class BaseLLMAgent:
         self,
         model_name: Optional[str] = None,
         base_url: Optional[str] = None,
-        delay_between_requests: Optional[float] = 40,
+        delay_between_requests: Optional[float] = 0,
     ) -> None:
         """
         Initializes the API client with graceful fallbacks.
@@ -67,7 +67,7 @@ class BaseLLMAgent:
         }
 
         # Allow overriding max_tokens safely (defaulting to a safer 4096 for code)
-        max_tokens = opts.get("max_tokens", int(os.environ.get("LLM_MAX_TOKENS", "4096")))
+        max_tokens = opts.get("max_tokens", int(os.environ.get("local_context_struct_packaging", "12000")))
         if max_tokens:
             kw["max_tokens"] = max_tokens
 
@@ -189,7 +189,7 @@ class BaseLLMAgent:
             # Truncated code is incomplete; preserve the original instead.
             print(
                 f"  [LLM] reply TRUNCATED at the token limit for {base_name}; "
-                "keeping the input unchanged (raise LLM_MAX_TOKENS to allow "
+                "keeping the input unchanged (raise local_context_struct_packaging to allow "
                 "longer output)"
             )
             return original_code

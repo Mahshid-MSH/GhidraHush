@@ -7,11 +7,7 @@ from dotenv import load_dotenv, set_key
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 
-from ghidra_scripts.function_extractor import extract_functions
-
 from llm.c_code_enhancer import CCodeEnhancer
-from ghidra_scripts.dump_global_values import generate_global_files
-from utils.add_missing_globals import add_missing_values
 from llm.evasion_techniques import (
     DefensiveEvasion,
     validate_technique_parameters,
@@ -42,6 +38,13 @@ STAGES = {
 }
 
 ENV_PATH = os.path.abspath(".env")
+
+
+def _start_ghidra():
+    """Start PyGhidra only for pipeline stages that access the Ghidra project."""
+    import pyghidra
+
+    pyghidra.start("-Xmx8g")
 
 
 def parse_args():
@@ -86,6 +89,8 @@ def run_pipeline():
     if start_stage == 1:
         print_stage(1, STAGES[1])
         try:
+            from ghidra_scripts.function_extractor import extract_functions
+
             extract_functions(input_exe_path, workspace_dir=workspace_dir)
             mark_stage_complete(1)
             print(
@@ -103,6 +108,9 @@ def run_pipeline():
     elif start_stage == 2:
         print_stage(2, STAGES[2])
         try:
+            _start_ghidra()
+            from ghidra_scripts.dump_global_values import generate_global_files
+
             generate_global_files(input_exe_path, workspace_dir=workspace_dir)
             mark_stage_complete(2)
             print(f"{Colors.GREEN}Stage 2 completed successfully.{Colors.RESET}")
@@ -139,6 +147,9 @@ def run_pipeline():
 
     elif start_stage == 4:
         try:
+            _start_ghidra()
+            from utils.add_missing_globals import add_missing_values
+
             add_missing_values(workspace_dir=workspace_dir, path_to_binary=input_exe_path)
             orch = CompilerOrchestrator(
                 model_name=model_name,

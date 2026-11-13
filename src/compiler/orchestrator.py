@@ -94,7 +94,8 @@ class CompilerOrchestrator:
             if os.path.isfile(src_path):
                 shutil.copy2(src_path, dst_path)
         files = [os.path.join(target_dir, f) for f in os.listdir(target_dir)
-                 if f.endswith((".c", ".cpp"))]
+                 if f.endswith((".c", ".cpp"))
+                 and f != "data_globals.c"]
         self._preflight_header(want_cpp=any(f.endswith(".cpp") for f in files))
         if not files:
             print(f"No .c/.cpp files found in {target_dir}")
@@ -138,7 +139,7 @@ class CompilerOrchestrator:
                 f"in {report_path.name}"
             )
         except Exception as e:
-            print(f"[xlsx warning] Skipping Excel reporting (pandas/openpyxl missing or error: {e})")
+            print(f"[xlsx warning] Skipping Excel reporting (openpyxl missing or error: {e})")
     # ------------------------------------------------------------------
     def _process_one(self, filepath):
         filename = os.path.basename(filepath)
@@ -200,7 +201,7 @@ class CompilerOrchestrator:
             repairs += 1
             if not self._repair_cycle(filepath, errors, filename, attempt,
                                       is_cpp):
-                self._repair_cycle(filepath, errors, filename, attempt, is_cpp)
+                print(f"[repair] attempt {attempt} did not produce a compiling patch")
         self.per_function.append({                        # <-- NEW (both exits)
             "name": filename,
             "ok": False,                                  # reached here = failed
@@ -255,8 +256,9 @@ class CompilerOrchestrator:
         patches = response.get("header_patches", [])
         db = SymbolDB(self.workspace)
 
-        pending_protos = []
-        applied_protos = []  # Declared ONCE at the top
+        pending_protos = {}
+        pending_globals = {}
+        pending_types = {}
 
         implicated = set(re.findall(r'\b[A-Za-z_]\w*\b', error_block or ""))
         for patch in patches:
@@ -266,7 +268,7 @@ class CompilerOrchestrator:
             if '(' in proto and ')' in proto:
                 m = re.search(r'([A-Za-z_~][\w:]*)\s*\(', proto)
                 if m and m.group(1).split('::')[-1] in implicated:
-                    pending_protos.append((m.group(1).split('::')[-1], proto))
+                    pending_protos[m.group(1).split('::')[-1]] = proto
 
             # Case 2: Global Variable Declaration (e.g., extern const uint8_t _VirusBody[];)
             elif proto.startswith("extern "):
@@ -275,25 +277,29 @@ class CompilerOrchestrator:
                     gtype, gname = m.groups()
                     is_array = '[' in proto
                     actual_type = f"{gtype}[]" if is_array else gtype
-                    db.add_or_update_global(gname, gtype=actual_type, is_string=False)
-                    applied_protos.append(gname)
-                    print(f"[DB patch] Updated global variable '{gname}' -> {actual_type}")
+                    pending_globals[gname] = actual_type
 
             # Case 3: Custom Type / Struct Definition
             elif proto.startswith(("typedef", "struct", "union", "enum")):
                 m = re.search(r'(?:struct|union|enum)\s+([A-Za-z_]\w*)', proto)
                 if m:
                     tname = m.group(1)
-                    db.add_custom_type(tname, proto)
-                    applied_protos.append(tname)
-                    print(f"[DB patch] Added/Updated custom type '{tname}'")
+                    pending_types[tname] = proto
 
-        if not fixed_code.strip() and not pending_protos and not applied_protos:
+        if not fixed_code.strip() and not pending_protos and not pending_globals and not pending_types:
             return False
 
-        # Snapshot everything we might have to roll back.
+        # Snapshot all affected state before making any database or file changes.
         prev_header = open(self.header_path, encoding="utf-8").read()
-        prev_rows = {n: db.get_function_by_name(n) for n, _ in pending_protos}
+        prev_functions = {
+            name: db.get_function_by_name(name) for name in pending_protos
+        }
+        prev_globals = {
+            name: db.get_global_by_name(name) for name in pending_globals
+        }
+        prev_types = {
+            name: db.get_custom_type_by_name(name) for name in pending_types
+        }
 
         # Fabrication check FIRST -- reject before touching DB or header.
         if fixed_code.strip():
@@ -306,55 +312,66 @@ class CompilerOrchestrator:
                       f"{RESET}")
                 return False
 
+        def rollback_state():
+            for name, previous in prev_functions.items():
+                if previous is None:
+                    db.delete_function(name)
+                else:
+                    db.add_or_update_function(*previous)
+            for name, previous in prev_globals.items():
+                if previous is None:
+                    db.delete_global(name)
+                else:
+                    db.add_or_update_global(
+                        name, gtype=previous[0], value_or_expr=previous[1],
+                        is_string=bool(previous[2]),
+                    )
+            for name, previous in prev_types.items():
+                if previous is None:
+                    db.delete_custom_type(name)
+                else:
+                    db.restore_custom_type(name, previous[0])
+            try:
+                db.export_header(os.path.basename(self.header_path))
+            finally:
+                with open(self.header_path, "w", encoding="utf-8") as f:
+                    f.write(prev_header)
+                if fixed_code.strip():
+                    with open(filepath, "w", encoding="utf-8") as f:
+                        f.write(broken_code)
+
         try:
-            for name, proto in pending_protos:
-                db.parse_and_upsert_prototype(proto)
-                applied_protos.append(name)
+            for name, gtype in pending_globals.items():
+                db.add_or_update_global(name, gtype=gtype, is_string=False)
+                print(f"[DB patch] Updated global variable '{name}' -> {gtype}")
+            for name, definition in pending_types.items():
+                db.add_custom_type(name, definition)
+                print(f"[DB patch] Added/Updated custom type '{name}'")
+            for name, proto in pending_protos.items():
+                if not db.parse_and_upsert_prototype(proto):
+                    raise ValueError(f"Could not parse function prototype: {proto}")
             db.export_header(os.path.basename(self.header_path))
             if fixed_code.strip():
-                fabricated = re.findall(
-                    r'^\s*(?:const\s+)?\w+[\w\s*]*\b((?:DAT_|FUN_)[0-9A-Fa-f]+)\s*(?:=|\[|;)',
-                    fixed_code, re.MULTILINE)
-                if fabricated:
-                    print(f"{RED}[repair] REJECTED: LLM fabricated declaration(s) "
-                          f"for binary symbol(s) {sorted(set(fabricated))} -- "
-                          f"these may only be declared by the resolver{RESET}")
-                    return False
                 with open(filepath, "w", encoding="utf-8") as f:
                     f.write(fixed_code)
             # THE gate: the (patched header, new code) pair must compile.
             ok, errors = self.compiler.compile(filepath, self.dir_output)
             if ok:
-                if applied_protos:
+                changed_names = [
+                    *pending_protos, *pending_globals, *pending_types
+                ]
+                if changed_names:
                     print(f"[DB patch] verified with caller: "
-                          f"{[p for p in applied_protos]}")
+                          f"{changed_names}")
                 self.compiler.compile_globals()
                 return True
             # Failed -> full rollback: DB, header, AND caller code.
-            for name in applied_protos:
-                if prev_rows.get(name):
-                    db.add_or_update_function(*prev_rows[name])
-                else:
-                    db.delete_function(name)
-            with open(self.header_path, "w", encoding="utf-8") as f:
-                f.write(prev_header)
-            if fixed_code.strip():
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(broken_code)
+            rollback_state()
             print("[repair] patch+code rejected by compiler -- fully rolled back")
             return False
         except Exception as e:
             # Crash safety: same rollback path.
-            for name in applied_protos:
-                if prev_rows.get(name):
-                    db.add_or_update_function(*prev_rows[name])
-                else:
-                    db.delete_function(name)
-            with open(self.header_path, "w", encoding="utf-8") as f:
-                f.write(prev_header)
-            if fixed_code.strip():
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(broken_code)
+            rollback_state()
             print(f"[repair] exception during apply, rolled back: {e}")
             return False
 

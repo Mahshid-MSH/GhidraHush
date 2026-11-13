@@ -20,13 +20,11 @@ from pathlib import Path
 
 import requests
 import openpyxl
+from dotenv import load_dotenv
 
 NOISE_APIS = {"NtTestAlert", "LdrpCallInitRoutine", "RtlUserThreadStart"}
 HEX = re.compile(r"0x[0-9a-fA-F]+")
 
-CAPE = os.environ.get("CAPE_API_URL", "http://host.docker.internal:8000/apiv2")
-TOKEN = os.environ.get("CAPE_API_TOKEN", "")
-HEADERS = {"Authorization": f"Token {TOKEN}"} if TOKEN else {}
 OPTIONS = {"timeout": 60, "machine": "", "package": ""}
 MAX_LCS_CELLS = 25_000_000
 COMPARISON_HEADERS = (
@@ -36,6 +34,17 @@ COMPARISON_HEADERS = (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_XLSX_PATH = PROJECT_ROOT / "Results" / "comparisons.xlsx"
+
+
+def _cape_settings():
+    """Load CAPE configuration at operation time instead of module import."""
+    load_dotenv()
+    cape_url = os.environ.get(
+        "CAPE_API_URL", "http://host.docker.internal:8000/apiv2"
+    )
+    token = os.environ.get("CAPE_API_TOKEN", "")
+    headers = {"Authorization": f"Token {token}"} if token else {}
+    return cape_url, headers
 
 
 def append_to_excel(row, xlsx_path=DEFAULT_XLSX_PATH):
@@ -71,13 +80,17 @@ def append_to_excel(row, xlsx_path=DEFAULT_XLSX_PATH):
     return path
 
 
-def submit(path):
+def submit(path, cape_url=None, headers=None):
+    if cape_url is None or headers is None:
+        loaded_url, loaded_headers = _cape_settings()
+        cape_url = cape_url or loaded_url
+        headers = loaded_headers if headers is None else headers
     with open(path, "rb") as f:
         response = requests.post(
-            f"{CAPE}/tasks/create/file/",
+            f"{cape_url}/tasks/create/file/",
             files={"file": (Path(path).name, f)},
             data=OPTIONS,
-            headers=HEADERS,
+            headers=headers,
         )
     response.raise_for_status()
     result = response.json()
@@ -86,10 +99,16 @@ def submit(path):
     return result["data"]["task_ids"][0]
 
 
-def wait(task_id, poll=10, limit=1800):
+def wait(task_id, poll=10, limit=1800, cape_url=None, headers=None):
+    if cape_url is None or headers is None:
+        loaded_url, loaded_headers = _cape_settings()
+        cape_url = cape_url or loaded_url
+        headers = loaded_headers if headers is None else headers
     start = time.time()
     while time.time() - start < limit:
-        response = requests.get(f"{CAPE}/tasks/status/{task_id}/", headers=HEADERS)
+        response = requests.get(
+            f"{cape_url}/tasks/status/{task_id}/", headers=headers
+        )
         status = response.json().get("data")
         print(f"[task {task_id}] {status}", file=sys.stderr)
         if status == "reported":
@@ -100,10 +119,14 @@ def wait(task_id, poll=10, limit=1800):
     raise TimeoutError(task_id)
 
 
-def report(task_id):
+def report(task_id, cape_url=None, headers=None):
+    if cape_url is None or headers is None:
+        loaded_url, loaded_headers = _cape_settings()
+        cape_url = cape_url or loaded_url
+        headers = loaded_headers if headers is None else headers
     response = requests.get(
-        f"{CAPE}/tasks/get/report/{task_id}/json/",
-        headers=HEADERS,
+        f"{cape_url}/tasks/get/report/{task_id}/json/",
+        headers=headers,
     )
     response.raise_for_status()
     return response.json()
@@ -276,15 +299,18 @@ def print_lcs(c_ref, c_cand):
 
 def process_pair(path_ref, path_cand, results_xlsx=DEFAULT_XLSX_PATH):
     """Submit, wait, fetch, diff and LCS-score one pair, then append to Excel."""
-    t_ref, t_cand = submit(path_ref), submit(path_cand)
+    cape_url, headers = _cape_settings()
+    t_ref = submit(path_ref, cape_url=cape_url, headers=headers)
+    t_cand = submit(path_cand, cape_url=cape_url, headers=headers)
     print(
         f"submitted: original={t_ref} ({path_ref})  "
         f"candidate={t_cand} ({path_cand})",
         file=sys.stderr,
     )
-    wait(t_ref)
-    wait(t_cand)
-    r_ref, r_cand = report(t_ref), report(t_cand)
+    wait(t_ref, cape_url=cape_url, headers=headers)
+    wait(t_cand, cape_url=cape_url, headers=headers)
+    r_ref = report(t_ref, cape_url=cape_url, headers=headers)
+    r_cand = report(t_cand, cape_url=cape_url, headers=headers)
 
     result = compare(features(r_ref), features(r_cand))
     for k, v in result.items():

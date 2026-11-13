@@ -41,22 +41,27 @@ The pipeline is intended for **authorized reverse engineering, malware analysis,
 
 ### Container toolchain
 
-The Docker image installs Python 3.11, OpenJDK 21, Ghidra 12.1.2, and 32-/64-bit MinGW compilers. Python dependencies are listed in [requirements.txt](requirements.txt). Compose bind-mounts the repository into the container, so source changes are visible without rebuilding the image.
+The Docker image installs Python 3.11, OpenJDK 21, Ghidra 12.1.2, and 32-/64-bit MinGW compilers. Python dependencies and their resolved versions are pinned in [requirements.txt](requirements.txt) for the CPython 3.11/Linux container target. Compose bind-mounts the repository into the container, so source changes are visible without rebuilding the image.
 
 The provided Compose file starts only the `app` container. It does **not** start Ollama or configure GPU passthrough. If using Ollama, run it separately and configure an endpoint reachable from the container. GPU use depends on the external model server and host setup.
 
 ## Setup
 
 1. Clone the repository and change into its root directory.
-2. Create a root-level `.env` file. Keep credentials private; `.env` is ignored by Git. At minimum, configure your LLM endpoint and model:
+2. Create a file named `.env` in the repository root (next to `docker-compose.yaml`). Add the variables you need, one `NAME=value` per line. For example:
 
    ```dotenv
    LLM_BASE_URL=http://host.docker.internal:11434/v1
    LLM_MODEL=your-model-name
    LLM_API_KEY=your-provider-key
+    COMPILE_MAX_RETRIES=3
+    # Optional integrations:
+    # CAPE_API_URL=http://host.docker.internal:8000/apiv2
+    # CAPE_API_TOKEN=your-cape-token
+    # VT_API_KEY=your-virustotal-key
    ```
 
-   The URL above is only an example for a separately running OpenAI-compatible service. Use the endpoint and authentication required by your provider. For providers that do not require a key, set a harmless placeholder if the client requires one.
+  Replace the example model, URL, and credentials with values for your provider. The URL shown is for a separately running OpenAI-compatible service; the Compose project does not start Ollama. Do not commit real credentials. The root `.env` is Git-ignored.
 
 3. Build the image:
 
@@ -66,7 +71,7 @@ The provided Compose file starts only the `app` container. It does **not** start
 
 4. Confirm the configured endpoint is reachable from Docker. The Compose setup maps `host.docker.internal` to the host gateway on Linux; adjust `LLM_BASE_URL` if your model service is elsewhere.
 
-No `docker compose up` service is needed for the interactive wrapper. It invokes a short-lived app container for each selected stage.
+Compose reads the root `.env` and passes its values into the `app` container through the `env_file` setting. The interactive wrapper invokes a short-lived app container for each selected stage, so variables are available to the Python code without manually exporting them in your shell. Edit `.env` to change a value; the next `docker compose run` uses the updated value, and changing variables does not require rebuilding the image. The wrapper also maintains `INPUT_EXE_PATH` and `LAST_COMPLETED_STAGE` in `.env` itself.
 
 ## Configuration
 
@@ -77,27 +82,26 @@ Set values in the root `.env` file unless otherwise noted. Do not commit real AP
 | `LLM_BASE_URL` | OpenAI-compatible API base URL | Provider-specific; required for LLM stages. |
 | `LLM_MODEL` | Model identifier sent to the API | `deepseek-coder-v2` if unset. |
 | `LLM_API_KEY` | API authentication key | Depends on the endpoint. |
-| `LLM_MAX_TOKENS` | Maximum generated tokens | `4096`. Increase only as supported by the provider/model. |
-| `LLM_PACING_SECONDS` | Optional delay override | Current stage agents use the base agent's 40-second default, so this environment variable is not applied by the normal stage constructors. |
+| LLM response token limit | Maximum generated response tokens | The base agent currently defaults to `12000`. `LLM_MAX_TOKENS` is not currently consumed by the code. Increase only as supported by the provider/model. |
+| `LLM_PACING_SECONDS` | Optional delay between requests | Standard stage agents currently use a `0`-second delay; their constructors do not apply this environment variable. |
 | `COMPILE_MAX_RETRIES` | Repair attempts for compilation failures | `3`. |
 | `SDK_PROBE_COMPILER` | MinGW C compiler used for compilation and type probes | `i686-w64-mingw32-gcc`; the C++ compiler is derived from this name. |
-| `AUTO_APPROVE` | Compiler repair approval behavior | `1` (enabled). |
 | `STAGE3_QUARANTINE` | Quarantine likely stub functions before LLM processing | `1` (enabled). |
 | `CAPE_API_URL` | CAPE API base URL | `http://host.docker.internal:8000/apiv2`. |
 | `CAPE_API_TOKEN` | Optional CAPE authentication token | Empty by default. |
 | `VT_API_KEY` | Enables VirusTotal lookups in evaluation | Unset disables VirusTotal. |
 
-Custom Ghidra data-type archives can be placed in `gdt_archives/*.gdt`. Stage 1 loads archives found relative to the process working directory. The helper [generate_gdt.py](src/Auxiliary/generate_gdt.py) can build an archive from a C header.
+Custom Ghidra data-type archives can be generated with [generate_gdt.py](src/Auxiliary/generate_gdt.py). By default, archives are written to the repository-level `workspace/generated_gdt/`, which Stage 1 searches for every run. Use `--dir` to select a different output location; archives written elsewhere are not automatically loaded by Stage 1.
 
 ## Run the workflow
 
-Start the interactive wrapper from the repository root:
+Start the interactive wrapper with the binary path as its required argument:
 
 ```sh
-./GhidraHush.sh
+./GhidraHush.sh /path/to/sample.exe
 ```
 
-Enter the path to an executable when prompted. The wrapper copies it into a newly allocated workspace named after the binary (for example, `workspace/sample/`, then `workspace/sample_1/` on a later launch). It then presents stages 1–6. Choose a stage, wait for that container run to finish, inspect or adjust its outputs as needed, then select the next stage from the menu.
+The path may be absolute or relative to the directory from which the wrapper is launched. The wrapper copies the binary into a newly allocated workspace named after the binary (for example, `workspace/sample/`, then `workspace/sample_1/` on a later launch). It then presents stages 1–6. Choose a stage, wait for that container run to finish, inspect or adjust its outputs as needed, then select the next stage from the menu.
 
 **Each wrapper launch allocates a new workspace and resets the completion marker.** To continue work in an existing workspace, do not launch the wrapper again; invoke the entry point directly with that workspace and its copied executable:
 
@@ -108,28 +112,29 @@ docker compose run --rm app python3 ./src/entry.py \
   --exe workspace/sample/sample.exe
 ```
 
-Replace the stage number, workspace, and executable path with the intended values. The entry point requires `--workspace` and `--exe`; `--stage` accepts 1 through 6 and defaults to 1. The wrapper's manual filtering step is important: inspect extracted functions and remove irrelevant runtime/library functions before running later stages. Preserve the workspace between stages.
+Replace the stage number, workspace, and executable path with the intended values. The entry point requires `--workspace` and `--exe`; `--stage` accepts 1 through 6 and defaults to 1. After Stage 1, review the extracted functions and remove any remaining irrelevant functions before later stages; the extractor already filters many runtime, thunk, and library functions. Preserve the workspace between stages.
 
 ## Stages
 
 | Stage | Operation | Main result |
 | --- | --- | --- |
-| 1 | Analyze and decompile with Ghidra; build a reachable-function call graph. | `extracted_functions/<binary>/` |
+| 1 | Analyze and decompile with Ghidra; build a reachable-function call graph. | `extracted_functions/<binary>/`, including `call_graph.json` |
 | 2 | Recover global data and type information. | `data_globals.h`, `data_globals.c`, and symbol metadata in the workspace. |
 | 3 | Clean/refactor extracted C/C++ using the configured LLM; likely stubs may be quarantined. | `processed_functions/`, updated headers, and quarantine metadata when applicable. |
-| 4 | Resolve missing declarations, compile translation units, and attempt repairs. | `compiled_successfully/`, `failed_functions/`, `output_objects/`, and `llm_responses/`. |
+| 4 | Resolve missing declarations, preflight-compile shared globals, compile function translation units, and attempt repairs. | `compiled_successfully/`, `failed_functions/`, `output_objects/`, and `llm_responses/`. |
 | 5 | Optionally generate configured research source variants. | Variant source directories under `compiled_successfully/`; **not linked executables**. |
 | 6 | Compare candidate executables with the original using CAPE and, optionally, VirusTotal. | Workspace evaluation folders and the shared Excel workbook. |
 
-Stages are run individually; the tool does not automatically chain all six. Stage 4 compiles individual C/C++ translation units into object files and does not link them into an executable. Stage 5 can use Stage 4 sources when present, otherwise processed sources. Review and validate any generated changes in a controlled environment.
+Stages are run individually; the tool does not automatically chain all six. Stage 3 carries the Stage 1 call graph into `processed_functions/`; Stage 4 uses it for callee-first ordering, falling back to sorted filenames if the graph is missing or cyclic. Stage 4 compiles `data_globals.c` as a shared preflight check, then compiles individual function translation units into object files; it does not link them into an executable. Stage 5 can use Stage 4 sources when present, otherwise processed sources. Review and validate any generated changes in a controlled environment.
 
 ## Workspace and outputs
 
-Each run is organized under `workspace/<binary-name>/` (with a numeric suffix if that directory already exists). Typical contents include:
+Each run is organized under `workspace/<binary-name>/` (with a numeric suffix if that directory already exists). The GDT directory is shared at repository level; other paths below are per-run contents.
 
 | Path | Contents |
 | --- | --- |
 | `extracted_functions/<binary>/` | Decompiled function sources and call-graph data from Stage 1. |
+| Repository `workspace/generated_gdt/` | Custom GDT archives loaded by Stage 1; shared across runs. |
 | `ghidra_project/` | Shared Ghidra project for the run. |
 | `data_globals.h`, `data_globals.c` | Global declarations and data emitted by Stage 2. |
 | `processed_functions/` | LLM-processed source from Stage 3. |
@@ -146,7 +151,7 @@ Workspace artifacts may contain proprietary or sensitive decompiled code. Protec
 
 Stage 6 searches recursively for `.exe`, `.dll`, and `.sys` candidates **only** under `executable_results/diversified_binaries/`. Place independently built and linked candidate binaries there before selecting Stage 6. The original is copied into `executable_results/original/` when the workspace is prepared.
 
-CAPE comparisons and compilation/evaluation summaries are appended to `Results/comparisons.xlsx`. CAPE must be reachable at `CAPE_API_URL`; the configured service receives submitted samples. If `VT_API_KEY` is set, candidate files may be looked up or submitted to VirusTotal according to the scanner's behavior and account limits. VirusTotal is skipped when no key is configured. Check the policies of those services before sending samples.
+CAPE comparisons and compilation/evaluation summaries are appended to `Results/comparisons.xlsx`. CAPE must be reachable at `CAPE_API_URL`; the configured service receives the original and candidate samples. For each candidate, Stage 6 attempts the CAPE comparison and, when `VT_API_KEY` is set, a VirusTotal lookup or scan. A CAPE failure is recorded as a partial result and does not prevent the VT attempt. If there are no candidates, neither service is queried. VirusTotal reuses a known report when possible and uploads an unknown candidate when necessary; it is skipped when no key is configured. Check both services' policies before sending samples.
 
 Evaluation can also be run from the repository root if the listed Python dependencies are installed in the host environment:
 
@@ -186,7 +191,7 @@ The `tests/` directory contains sample fixtures; the repository does not current
 
 - **LLM connection/authentication errors:** Verify the OpenAI-compatible URL, model identifier, API key, and container-to-host/network connectivity. A service listening only on the host loopback may not be reachable from the container via `localhost`.
 - **No extracted functions or poor pseudocode:** Results depend on the binary, symbols, Ghidra analysis, and entry-point discovery. Inspect the Ghidra project and extracted output; decompilation is inherently approximate.
-- **Missing custom types:** Confirm `.gdt` files are under `gdt_archives/` in the working directory used for the stage.
+- **Missing custom types:** Confirm `.gdt` files are under the repository-level `workspace/generated_gdt/` directory; Stage 1 searches that shared location. Archives generated with a custom `--dir` must be copied there or explicitly loaded by another means.
 - **Compiler failures:** Check that the translation unit and shared `data_globals.h` are present, inspect `failed_functions/` and `llm_responses/`, and confirm the configured MinGW toolchain is available in the image.
 - **No candidates evaluated:** Stage 6 only scans `executable_results/diversified_binaries/`; source files and `.o` files are not candidates.
 - **No CAPE results:** Confirm CAPE is running, reachable from the app container, and configured with the correct API URL/token.

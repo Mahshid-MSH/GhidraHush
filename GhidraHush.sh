@@ -1,5 +1,9 @@
 #!/bin/bash
 
+# Keep relative binary paths relative to the directory from which the script
+# was launched, even though the workflow itself runs from the repository root.
+CALLER_DIR="$PWD"
+
 # --- Pin Working Directory ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
@@ -175,16 +179,30 @@ show_menu() {
 
 show_banner
 
-read -p "$(echo -e "${YELLOW}Please enter the path to the exe: ${RESET}")" raw_input_exe
-if [[ -z "$raw_input_exe" ]]; then
-    echo -e "${RED}${BOLD}Error:${RESET} ${RED}No executable path provided.${RESET}"
+if [[ "$#" -eq 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    echo -e "Usage: $0 <path-to-binary>"
+    echo "Provide exactly one binary path; relative paths are resolved from the launch directory."
+    exit 0
+fi
+
+if [[ "$#" -ne 1 ]]; then
+    echo -e "Usage: $0 <path-to-binary>"
+    echo "Provide exactly one binary path; relative paths are resolved from the launch directory."
     exit 1
 fi
-raw_input_exe="${raw_input_exe/#\~/$HOME}"
-raw_input_exe=$(realpath "$raw_input_exe" 2>/dev/null || echo "$raw_input_exe")
 
-if [[ ! -f "$raw_input_exe" ]]; then
-    echo -e "${RED}${BOLD}Error:${RESET} ${RED}Specified executable '$raw_input_exe' does not exist.${RESET}"
+raw_input_exe="$1"
+raw_input_exe="${raw_input_exe/#\~/$HOME}"
+if [[ "$raw_input_exe" != /* ]]; then
+    raw_input_exe="${CALLER_DIR}/${raw_input_exe}"
+fi
+raw_input_exe=$(realpath -e -- "$raw_input_exe" 2>/dev/null) || {
+    echo -e "${RED}${BOLD}Error:${RESET} ${RED}Specified binary does not exist: '$1'.${RESET}"
+    exit 1
+}
+
+if [[ ! -f "$raw_input_exe" || ! -r "$raw_input_exe" ]]; then
+    echo -e "${RED}${BOLD}Error:${RESET} ${RED}Specified binary is not a readable file: '$raw_input_exe'.${RESET}"
     exit 1
 fi
 target_exe_name=$(basename "$raw_input_exe")
@@ -196,7 +214,10 @@ echo -e "${GREEN}Allocated workspace: ${BOLD}${workspace_dir}${RESET}"
 # Copy target binary into workspace
 target_exe_name=$(basename "$raw_input_exe")
 copied_exe_path="${workspace_dir}/${target_exe_name}"
-cp "$raw_input_exe" "$copied_exe_path"
+if ! cp -- "$raw_input_exe" "$copied_exe_path"; then
+    echo -e "${RED}${BOLD}Error:${RESET} ${RED}Failed to copy binary into workspace.${RESET}"
+    exit 1
+fi
 echo -e "${GREEN}Copied executable into workspace: ${BOLD}${copied_exe_path}${RESET}"
 
 update_env_var "INPUT_EXE_PATH" "$copied_exe_path"

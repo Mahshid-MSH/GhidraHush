@@ -24,6 +24,9 @@ from utils.getprocaddress_resolver import (
 # ---------------------------------------------------------------------------
 # Constants & Filters
 # ---------------------------------------------------------------------------
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_GDT_DIR = os.path.join(PROJECT_ROOT, "workspace", "generated_gdt")
+
 TARGET_EXCEPTIONS = ["winmain", "entry"]
 
 # User entry points, normalized without leading underscores.
@@ -215,7 +218,7 @@ def patch_compiler_helpers(program):
         program.endTransaction(tx_helpers, True)
 
 
-def load_gdt_archives(program, gdt_dir="gdt_archives"):
+def load_gdt_archives(program, gdt_dir=DEFAULT_GDT_DIR):
     """Loads custom Ghidra Data Type (.gdt) archives into the program context."""
     abs_gdt_dir = os.path.abspath(gdt_dir)
     program_dtmgr = program.getDataTypeManager()

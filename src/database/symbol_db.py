@@ -213,6 +213,17 @@ class SymbolDB:
             """, (name, gtype, value_or_expr, 1 if is_string else 0))
             conn.commit()
 
+    def get_global_by_name(self, name):
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT type, value_or_expr, is_string FROM globals WHERE name = ?",
+                (name,),
+            ).fetchone()
+
+    def delete_global(self, name):
+        with self._conn() as conn:
+            conn.execute("DELETE FROM globals WHERE name = ?", (name,))
+
     def add_predeclaration(self, name, decl):
         """Extern declaration emitted into data_globals.c (never the header)."""
         with self._conn() as conn:
@@ -234,6 +245,25 @@ class SymbolDB:
                            "VALUES (?)", (name,))
             cursor.execute("DELETE FROM globals WHERE name = ?", (name,))
             conn.commit()
+
+    def get_custom_type_by_name(self, name):
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT definition FROM custom_types WHERE name = ?", (name,)
+            ).fetchone()
+
+    def restore_custom_type(self, name, definition):
+        """Restore a previously recorded definition during repair rollback."""
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO custom_types (name, definition) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET definition=excluded.definition",
+                (name, definition),
+            )
+
+    def delete_custom_type(self, name):
+        with self._conn() as conn:
+            conn.execute("DELETE FROM custom_types WHERE name = ?", (name,))
 
     def unexclude_global(self, name):
         with self._conn() as conn:
@@ -314,10 +344,11 @@ class SymbolDB:
                                 (name,)).fetchone() is not None
 
     def get_function_by_name(self, name):
-        """Full row, for backup-before-patch / revert logic."""
+        """Return a record compatible with add_or_update_function arguments."""
         with self._conn() as conn:
             return conn.execute(
-                "SELECT name, return_type, parameters FROM functions "
+                "SELECT name, return_type, parameters, is_variadic, func_id "
+                "FROM functions "
                 "WHERE name = ?", (name,)).fetchone()
 
     def delete_function(self, name):
