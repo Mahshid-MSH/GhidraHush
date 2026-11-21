@@ -4,8 +4,8 @@ from typing import Any
 from openpyxl import Workbook, load_workbook
 
 HEADERS = (
-    "Run ID", "Binary", "Function", "Status", "Repairs", "Language",
-    "Total Binary Success", "Total Binary Failed", "Total Repairs",
+    "Run ID", "Binary", "Function", "Status", "Language",
+    "Total Binary Success", "Total Binary Failed",
 )
 
 
@@ -21,7 +21,6 @@ class CompilationReport:
             binary = entry.get("binary", "")
             success = entry.get("success", 0)
             failed = entry.get("failed", 0)
-            repairs = entry.get("total_repairs", 0)
             run_id = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for function in entry.get("functions", []):
                 rows.append({
@@ -29,22 +28,18 @@ class CompilationReport:
                     "Binary": binary,
                     "Function": function.get("name"),
                     "Status": "Success" if function.get("ok") else "Failed",
-                    "Repairs": function.get("repairs", 0),
                     "Language": function.get("lang"),
                     "Total Binary Success": success,
                     "Total Binary Failed": failed,
-                    "Total Repairs": repairs,
                 })
             rows.append({
                 "Run ID": run_id,
                 "Binary": binary,
                 "Function": "OVERALL",
                 "Status": "Summary",
-                "Repairs": repairs,
                 "Language": "",
                 "Total Binary Success": success,
                 "Total Binary Failed": failed,
-                "Total Repairs": repairs,
             })
 
         os.makedirs(os.path.dirname(os.path.abspath(self.file_path)), exist_ok=True)
@@ -59,7 +54,20 @@ class CompilationReport:
             sheet = workbook[self.sheet_name]
         else:
             sheet = workbook.create_sheet(self.sheet_name)
+        existing_headers = tuple(cell.value for cell in sheet[1]) if sheet.max_row else ()
+        if existing_headers != HEADERS:
+            old_rows = list(sheet.iter_rows(min_row=2, values_only=True))
+            old_indices = {name: index for index, name in enumerate(existing_headers)}
+            preserved_rows = [
+                [row[old_indices[name]] if old_indices.get(name, len(row)) < len(row)
+                 else None for name in HEADERS]
+                for row in old_rows
+            ]
+            if sheet.max_row:
+                sheet.delete_rows(1, sheet.max_row)
             sheet.append(HEADERS)
+            for old_row in preserved_rows:
+                sheet.append(old_row)
         for row in rows:
             sheet.append([row.get(column) for column in HEADERS])
         sheet.freeze_panes = "A2"

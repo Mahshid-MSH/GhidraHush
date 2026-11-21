@@ -1,11 +1,4 @@
-#!/usr/bin/env python3
-"""Extract globals and custom types into the Stage 2 symbol database.
 
-Objects are planned from symbols and references, pointer values are emitted as
-symbolic references when evidence supports them, and recovered layouts are
-verified with compile-time size/offset assertions. Extraction reads the shared
-Ghidra project without mutating its listing.
-"""
 
 import bisect
 import os
@@ -324,8 +317,9 @@ class TypeRegistry:
         self.seen = set()
         self.enum_consts = set()
         self._origin = {}
-        self._fn_resolved = {}      # fnptr_<name> -> typedef actually emitted
+        self._fn_resolved = {}      # id(FunctionDefinition) -> emitted typedef name
         self._fn_by_sig = {}        # signature   -> first typedef with it
+        self._fn_names_used = set()  # every name _fnptr has ever emitted
         self._fields_cache = {}
 
     # -- basics ----------------------------------------------------------------
@@ -488,37 +482,50 @@ class TypeRegistry:
                 self.register(f["dt"])
             elif f["kind"] == "bits":
                 self.register(f["base"])
+            elif f["kind"] == "bitgroup":
+                for m in f["members"]:
+                    self.register(m["base"])
         pack = 0 if kind == "union" else self._pack_value(dt)
+        byte_exact = (kind != "union") and pack == 1
         total = dt.getLength()
         lines = []
-        if pack:
+
+        if pack and not byte_exact:
             lines.append(f"#pragma pack(push, {pack})")
         lines.append(f"typedef {kind} {name} {{")
         for f in fields:
             if f["kind"] == "pad":
+
                 lines.append(f"    uint8_t {f['name']}[{f['len']}];")
             elif f["kind"] == "bits":
                 lines.append(f"    {f['ctype']} {f['name']} : {f['bits']};")
+            elif f["kind"] == "bitgroup":
+                w = self._bitgroup_base_width(f["len"])
+                inner = " ".join(f"uint{w * 8}_t {m['name']} : {m['bits']};"
+                                 for m in f["members"])
+                attr = " __attribute__((packed))" if (
+                    byte_exact and w > 1) else ""
+                lines.append(f"    struct {{ {inner} }} {f['name']}{attr};")
             else:
                 c_type, dim = self.parse(f["dt"])
-                lines.append(f"    {c_type} {f['name']}{dim};")
+                attr = " __attribute__((packed))" if (
+                    byte_exact and self._needs_packed_attr(c_type)) else ""
+                lines.append(f"    {c_type} {f['name']}{dim}{attr};")
         if kind == "union" and total > 0:
-            # raw view: lets the initializer preserve ALL bytes whichever
-            # member was active (C can only initialise one member otherwise)
+
             lines.append(f"    uint8_t _raw_bytes_[{total}];")
         elif not fields:
             lines.append("    uint8_t _empty_;")
         lines.append(f"}} {name};")
-        if pack:
+        if pack and not byte_exact:
             lines.append("#pragma pack(pop)")
         if EMIT_LAYOUT_ASSERTS and total > 0:
-            # [DIRTY] layout is part of the type: verify instead of trusting.
-            # GH_STATIC_ASSERT (header shim) = static_assert under g++, _Static_assert under
-            # gcc: the .cpp files are compiled with g++, which rejects the C11 keyword.
+
             lines.append(f'GH_STATIC_ASSERT(sizeof({name}) == {total}, '
                          f'"layout mismatch: sizeof({name})");')
             for f in fields:
-                if f["kind"] in ("field", "pad") and kind == "struct":
+
+                if f["kind"] in ("field", "pad", "bitgroup") and kind == "struct":
                     lines.append(f'GH_STATIC_ASSERT(offsetof({name}, {f["name"]}) == '
                                  f'{f["off"]}, "layout mismatch: {name}.{f["name"]}");')
         self.db.add_custom_type(name, "\n".join(lines) + "\n")
@@ -550,10 +557,17 @@ class TypeRegistry:
         out, used = [], set()
         pad_start, pad_len = None, 0
 
-        def unique(base, off):
+        def unique(base, off, bit_off=None):
+
             n = sanitize_c_name(base)
             if n in used:
-                n = f"{n}_0x{off:x}"
+                suffix = f"_0x{off:x}" if bit_off is None else f"_0x{off:x}_b{bit_off}"
+                candidate = n + suffix
+                i = 1
+                while candidate in used:
+                    candidate = f"{n}{suffix}_{i}"
+                    i += 1
+                n = candidate
             used.add(n)
             return n
 
@@ -565,10 +579,7 @@ class TypeRegistry:
             pad_start, pad_len = None, 0
 
         covered = 0
-        # Byte-exact (pack 1) rendering has no compiler-inserted padding, so a
-        # hole between components must become an explicit member or every later
-        # member shifts. With natural alignment the compiler pads by itself and
-        # adding our own would double it.
+
         byte_exact = (not is_union) and self._pack_value(dt) == 1
         for i in range(dt.getNumComponents()):
             comp = dt.getComponent(i)
@@ -596,7 +607,10 @@ class TypeRegistry:
                 covered = max(covered, off + length)
                 continue
             flush()
-            name = unique(comp.getFieldName() or f"field_0x{off:x}", off)
+            # FIX: bit offset must be read BEFORE unique() is called, so a
+            # colliding name can be disambiguated by it (see unique()).
+            bit_off = cdt.getBitOffset() if isinstance(cdt, BitFieldDataType) else None
+            name = unique(comp.getFieldName() or f"field_0x{off:x}", off, bit_off)
             if isinstance(cdt, BitFieldDataType):
                 base = cdt.getBaseDataType()
                 bc, bk, _, _ = self.scalar_info(self.strip(base)) if not isinstance(
@@ -612,9 +626,55 @@ class TypeRegistry:
         if not is_union and total > covered:
             out.append({"kind": "pad", "name": unique(f"_pad_0x{covered:x}", covered),
                         "off": covered, "len": total - covered, "dt": None})
+
+        if byte_exact:
+            merged, i = [], 0
+            while i < len(out):
+                f = out[i]
+                if f["kind"] != "bits":
+                    merged.append(f)
+                    i += 1
+                    continue
+                j, group = i, []
+                while j < len(out) and out[j]["kind"] == "bits" and out[j]["off"] == f["off"]:
+                    group.append(out[j])
+                    j += 1
+                merged.append({
+                    "kind": "bitgroup",
+                    "name": unique(f"_bits_0x{f['off']:x}", f["off"]),
+                    "off": f["off"],
+                    "len": max(g["len"] for g in group),
+                    "members": group,
+                })
+                i = j
+            out = merged
+
         if key is not None:
             self._fields_cache[key] = out
         return out
+
+    @staticmethod
+    def _bitgroup_base_width(n):
+        """Smallest stdint width (bytes) that can hold an `n`-byte storage
+        unit, so a bit-field group's un-pragma'd wrapper struct naturally
+        allocates EXACTLY what Ghidra reported -- not the base type's
+        original natural width, and not whatever an outer pack pragma would
+        have shrunk it to."""
+        for w in (1, 2, 4, 8):
+            if n <= w:
+                return w
+        return 8
+
+    # Types whose natural alignment is already 1: GCC warns (and -Werror
+    # would fail the build on) a redundant `__attribute__((packed))` on one
+    # of these, so the byte-exact renderer below skips it for them.
+    _ALIGN1_CTYPES = frozenset({"char", "int8_t", "uint8_t", "_Bool", "bool"})
+
+    @classmethod
+    def _needs_packed_attr(cls, ctype):
+        if "*" in ctype:
+            return True      # any pointer's own alignment is always > 1
+        return ctype not in cls._ALIGN1_CTYPES
 
     def _reg_enum(self, dt):
         name = sanitize_c_name(dt.getName())
@@ -681,12 +741,10 @@ class TypeRegistry:
 
     def _fnptr(self, fd):
         base = "fnptr_" + sanitize_c_name(fd.getName())
-        if base in self._fn_resolved:
-            return self._fn_resolved[base]
-        self._fn_resolved[base] = base      # recursion guard (before recursing)
-        # FIX: parameter / return struct types were only NAMED here, never
-        # registered, so a struct that appears only in a callback signature was
-        # used but never defined.
+        guard_key = id(fd)
+        if guard_key in self._fn_resolved:
+            return self._fn_resolved[guard_key]
+        self._fn_resolved[guard_key] = base     # recursion guard (identity-keyed)
         self.register(fd.getReturnType())
         ret_type, ret_dim = self.parse(fd.getReturnType())
         if ret_dim:
@@ -700,19 +758,25 @@ class TypeRegistry:
             params.append("...")
         param_list = ", ".join(params) if params else "void"
         cc = self._cc_attr(fd)
-        # FIX: calling convention is part of the signature. A stdcall callee
-        # called through a cdecl pointer corrupts the stack on x86.
+
         sig = f"{cc}{ret_type}({param_list})"
+
         existing = self._fn_by_sig.get(sig)
         if existing is not None:
-            # FIX: always define `base` too (previously returned the cached
-            # name but left `base` itself undefined for later lookups).
-            self.db.add_custom_type(base, f"typedef {existing} {base};\n")
-            return base
-        self._fn_by_sig[sig] = base
+            self._fn_resolved[guard_key] = existing
+            return existing
+
+        name = base
+        n = 1
+        while name in self._fn_names_used:
+            name = f"{base}_{n}"
+            n += 1
+        self._fn_names_used.add(name)
+        self._fn_by_sig[sig] = name
+        self._fn_resolved[guard_key] = name
         self.db.add_custom_type(
-            base, f"typedef {ret_type} ({cc}*{base})({param_list});\n")
-        return base
+            name, f"typedef {ret_type} ({cc}*{name})({param_list});\n")
+        return name
 
 
 # --- Data object model ---------------------------------------------------------
@@ -1246,6 +1310,13 @@ class GlobalValueExtractor:
                 v = hex_list(r) if r else "{0}"
             elif f["kind"] == "bits":
                 v = self._v_bits(f, foff)
+            elif f["kind"] == "bitgroup":
+                sub = []
+                for m in f["members"]:
+                    mv = self._v_bits(m, foff)
+                    if mv != "0":
+                        sub.append(f".{m['name']} = {mv}")
+                v = "{" + ", ".join(sub) + "}" if sub else "{0}"
             else:
                 cdt = self.reg.strip(f["dt"])
                 if isinstance(cdt, AbstractStringDataType):

@@ -1,7 +1,5 @@
 import os
 import re
-import subprocess
-import tempfile
 
 _PROTO_NAME_RE = re.compile(r'([A-Za-z_~][A-Za-z0-9_:~]*)\s*\(')
 _PROTO_CTRL_KEYWORDS = {'if', 'for', 'while', 'switch', 'return', 'catch', 'sizeof'}
@@ -167,52 +165,6 @@ def find_code_files(directory):
     
     code_files.sort()
     return code_files
-
-
-def syntax_check(code, workspace_dir, is_cpp=False, timeout=120):
-    """
-    The Compile Gate: Performs a fast syntax validation using GCC/Clang (`-fsyntax-only`).
-    
-    Why it's here: Instead of blindly trusting that the LLM's refactored code compiles, 
-    this function writes the code to a temporary file, forces-includes `data_globals.h`, 
-    and invokes a cross-compiler (like MinGW). If the compiler returns code 0, we know 
-    with absolute mathematical certainty that the code is syntactically valid C/C++.
-    """
-    compiler = os.environ.get("SDK_PROBE_COMPILER", "i686-w64-mingw32-gcc")
-    if is_cpp:
-        compiler = compiler.replace("gcc", "g++")
-        
-    header = os.path.abspath(os.path.join(workspace_dir, "data_globals.h"))
-    if not os.path.isfile(header):
-        return False, "data_globals.h not found"
-        
-    # Quick structural check before invoking the heavy compiler process
-    if code.count("{") != code.count("}") or code.count("(") != code.count(")"):
-        return False, "unbalanced braces/parens (truncated output?)"
-        
-    suffix = ".cpp" if is_cpp else ".c"
-    with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False,
-                                     encoding="utf-8") as f:
-        f.write(code)
-        path = f.name
-        
-    try:
-        cmd = [compiler, "-fsyntax-only", "-w", "-include", header,
-               "-I", os.path.abspath(workspace_dir)]
-        if is_cpp:
-            cmd.append("-fpermissive")
-        cmd.append(path)
-        
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout)
-        return proc.returncode == 0, proc.stderr or ""
-    except FileNotFoundError:
-        return False, f"compiler not found: {compiler}"
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
 
 
 def append_prototype_to_header(prototype, header_path="data_globals.h"):

@@ -12,7 +12,7 @@ class BaseLLMAgent:
     """
     Core LLM Orchestration Wrapper.
     """
-
+    DEFAULT_MAX_TOKENS = 32000  
     BASE_AGENT_VERSION = "v4-fixed-options"
 
     def __init__(
@@ -52,25 +52,14 @@ class BaseLLMAgent:
 
         return original_code
 
-    def _completion_kwargs(
-        self, prompt: str, temperature: float, options: Optional[dict[str, Any]]
-    ) -> dict[str, Any]:
-        """
-        Constructs the payload sent to the OpenAI-compatible API,
-        properly respecting passed options (like max_tokens).
-        """
+    def _completion_kwargs(self, prompt, temperature, options):
         opts = options or {}
         kw = {
             "model": self.model_name,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": temperature,
+            "max_tokens": opts.get("max_tokens", self.DEFAULT_MAX_TOKENS),
         }
-
-        # Allow overriding max_tokens safely (defaulting to a safer 4096 for code)
-        max_tokens = opts.get("max_tokens", int(os.environ.get("local_context_struct_packaging", "12000")))
-        if max_tokens:
-            kw["max_tokens"] = max_tokens
-
         return kw
 
     def stream_prompt(
