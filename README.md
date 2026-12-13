@@ -113,8 +113,8 @@ docker compose run --rm app python3 ./src/entry.py \
 Replace the stage number, workspace, and executable path with the intended values. The entry point requires `--workspace` and `--exe`; `--stage` accepts 1 through 6 and defaults to 1. After Stage 1, review the extracted functions and remove any remaining irrelevant functions before later stages; the extractor already filters many runtime, thunk, and library functions. Preserve the workspace between stages.
 
 ## Stages
-
-![GhidraHush banner](assets/GhidraHush_Pipeline.pdf)
+GhidraHush_Pipeline.pdf
+![GhidraHush banner](assets/GhidraHush_Pipeline.jpg)
 
 | Stage | Operation | Main result |
 | --- | --- | --- |
