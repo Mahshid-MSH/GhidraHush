@@ -114,7 +114,7 @@ Replace the stage number, workspace, and executable path with the intended value
 
 ## Stages
 GhidraHush_Pipeline.pdf
-![GhidraHush banner](assets/GhidraHush_Pipeline.jpg)
+![GhidraHush banner](assets/GhidraHush_Pipeline.svg)
 
 | Stage | Operation | Main result |
 | --- | --- | --- |
