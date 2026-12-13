@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import shutil
@@ -7,7 +6,6 @@ from pathlib import Path
 from database.symbol_db import SymbolDB
 from compiler.compilation_order import compilation_order
 from compiler.compiler_service import CompilerService
-from llm.patch_agent import PatchAgent
 from utils.ast_patcher import (
     analyze_ast_types,
     clean_decompiled_code,
@@ -31,22 +29,15 @@ def say(label, text, color=DIM, max_lines=14):
 class CompilerOrchestrator:
     def __init__(
         self,
-        model_name,
-        base_url,
-        max_retries,
         workspace_dir=".",
         binary_name="",
     ):
         self.workspace = os.path.abspath(workspace_dir)
         self.compiler = CompilerService(self.workspace)
-        self.agent = PatchAgent(model_name, base_url)
-        self.max_retries = max_retries
         self.dir_success = os.path.join(self.workspace, "compiled_successfully")
         self.dir_failed = os.path.join(self.workspace, "failed_functions")
         self.dir_output = os.path.join(self.workspace, "output_objects")
-        self.dir_logs = os.path.join(self.workspace, "llm_responses")
         self.header_path = os.path.join(self.workspace, "data_globals.h")
-        self.auto_approve = os.environ.get("AUTO_APPROVE", "1") == "1"
         self.stats = {"success": 0, "failed": 0}
         self._binary_name = binary_name or os.path.basename(os.environ.get("INPUT_EXE_PATH", ""))
         self.per_function = []
@@ -85,7 +76,7 @@ class CompilerOrchestrator:
 
     def process_directory(self, target_dir):
         for directory in (
-            self.dir_success, self.dir_output, self.dir_logs, self.dir_failed
+            self.dir_success, self.dir_output, self.dir_failed
         ):
             os.makedirs(directory, exist_ok=True)
         for filename in ("data_globals.h", "data_globals.c"):
@@ -94,7 +85,8 @@ class CompilerOrchestrator:
             if os.path.isfile(src_path):
                 shutil.copy2(src_path, dst_path)
         files = [os.path.join(target_dir, f) for f in os.listdir(target_dir)
-                 if f.endswith((".c", ".cpp"))]
+                 if f.endswith((".c", ".cpp"))
+                 and f != "data_globals.c"]
         self._preflight_header(want_cpp=any(f.endswith(".cpp") for f in files))
         if not files:
             print(f"No .c/.cpp files found in {target_dir}")
@@ -111,17 +103,15 @@ class CompilerOrchestrator:
         print(f"  {RED}failed:    {self.stats['failed']}{RESET}")
         print(
             "  artifacts: compiled_successfully/ failed_functions/ "
-            "output_objects/ llm_responses/"
+            "output_objects/"
         )
         print(f"{CYAN}{'=' * 60}{RESET}")
 
-        total_repairs = sum(f.get("repairs", 0) for f in self.per_function)
         summary_payload = {
             "binary": self._binary_name,
             "totals": dict(self.stats),
             "success": self.stats['success'],
             "failed": self.stats['failed'],
-            "total_repairs": total_repairs,
             "functions": self.per_function,
         }
 
@@ -138,20 +128,16 @@ class CompilerOrchestrator:
                 f"in {report_path.name}"
             )
         except Exception as e:
-            print(f"[xlsx warning] Skipping Excel reporting (pandas/openpyxl missing or error: {e})")
+            print(f"[xlsx warning] Skipping Excel reporting (openpyxl missing or error: {e})")
     # ------------------------------------------------------------------
     def _process_one(self, filepath):
+        """Compile once, re-running only after resolving Ghidra symbols."""
         filename = os.path.basename(filepath)
         is_cpp = filename.endswith(".cpp")
         print(f"\n{'-' * 50}\nProcessing: {filename}")
-        repairs = 0
+        self._preprocess(filepath, is_cpp)
         resolved_already = set()
-        attempt = 0
-        errors = ""
-        while attempt < self.max_retries:
-            if attempt == 0:
-                self._preprocess(filepath, is_cpp)
-
+        while True:
             ok, errors = self.compiler.compile(filepath, self.dir_output)
             if ok:
                 print(f"Success! {filename} compiled cleanly.")
@@ -159,12 +145,13 @@ class CompilerOrchestrator:
                 shutil.move(filepath, os.path.join(self.dir_success, filename))
                 self.stats["success"] += 1
                 self.per_function.append({
-                "name": filename, "ok": True, "repairs": repairs,
-                "lang": ".cpp" if is_cpp else ".c",
-            })
+                    "name": filename,
+                    "ok": True,
+                    "lang": ".cpp" if is_cpp else ".c",
+                })
                 return
 
-            # Demand-driven resolution: does NOT consume an attempt.
+            # Resolve known Ghidra symbols from binary data before recompiling.
             prog_missing = set(re.findall(
                 r"[‘'\"]((?:DAT_|FUN_)[0-9A-Fa-f]+)[’'\"]", errors))
             prog_missing |= {n for n in re.findall(
@@ -179,32 +166,22 @@ class CompilerOrchestrator:
                 add_missing_values(workspace_dir=self.workspace,
                                    path_to_binary=self._binary_name,
                                    names=sorted(prog_missing))
-                continue                              # recompile; free
+                continue
+            break
 
-            # From here on, every cycle consumes an attempt (LLM repair).
-            attempt += 1
+        err_lines = [line for line in errors.splitlines() if "error:" in line]
+        if any("data_globals.h" in line for line in err_lines):
+            print(f"{RED}Errors in data_globals.h; the function is not at fault.{RESET}")
+            self._retire_failed(filepath, errors, filename)
+            raise RuntimeError("header blocked compilation -- fix the "
+                               "generator, then re-run the stage")
 
-            err_lines = [l for l in errors.splitlines() if "error:" in l]
-            if any("data_globals.h" in l for l in err_lines):
-                print(f"{RED}Errors in data_globals.h -- the function is NOT "
-                      f"at fault. Not sending to the LLM.{RESET}")
-                self._retire_failed(filepath, errors, filename)
-                raise RuntimeError("header blocked compilation -- fix the "
-                                   "generator, then re-run the stage")
-
-            print(f"{YELLOW}Compilation failed (repair {attempt}): "
-                  f"{errors.count('error:')} error(s){RESET}")
-            say("compiler stderr:", errors, RED, max_lines=12)
-            if attempt >= self.max_retries:
-                break
-            repairs += 1
-            if not self._repair_cycle(filepath, errors, filename, attempt,
-                                      is_cpp):
-                self._repair_cycle(filepath, errors, filename, attempt, is_cpp)
-        self.per_function.append({                        # <-- NEW (both exits)
+        print(f"{YELLOW}Compilation failed: "
+              f"{errors.count('error:')} error(s){RESET}")
+        say("compiler stderr:", errors, RED, max_lines=12)
+        self.per_function.append({
             "name": filename,
-            "ok": False,                                  # reached here = failed
-            "repairs": repairs,
+            "ok": False,
             "lang": ".cpp" if is_cpp else ".c",
         })
         self._retire_failed(filepath, errors, filename)
@@ -246,140 +223,6 @@ class CompilerOrchestrator:
         return code
 
     # ------------------------------------------------------------------
-    def _apply_repair(self, filepath, response, broken_code, error_block):
-        """
-        Atomic application: prototype patch (if evidence-backed) + code
-        are verified TOGETHER; both roll back or both land.
-        """
-        fixed_code = response.get("full_fixed_code", "")
-        patches = response.get("header_patches", [])
-        db = SymbolDB(self.workspace)
-
-        pending_protos = []
-        applied_protos = []  # Declared ONCE at the top
-
-        implicated = set(re.findall(r'\b[A-Za-z_]\w*\b', error_block or ""))
-        for patch in patches:
-            proto = str(patch.get("replace", "")).strip()
-
-            # Case 1: Function Prototype (contains parentheses)
-            if '(' in proto and ')' in proto:
-                m = re.search(r'([A-Za-z_~][\w:]*)\s*\(', proto)
-                if m and m.group(1).split('::')[-1] in implicated:
-                    pending_protos.append((m.group(1).split('::')[-1], proto))
-
-            # Case 2: Global Variable Declaration (e.g., extern const uint8_t _VirusBody[];)
-            elif proto.startswith("extern "):
-                m = re.search(r'extern\s+(?:const\s+)?([\w\*]+)\s+([A-Za-z_]\w*)(?:\s*\[.*?\])?\s*;', proto)
-                if m:
-                    gtype, gname = m.groups()
-                    is_array = '[' in proto
-                    actual_type = f"{gtype}[]" if is_array else gtype
-                    db.add_or_update_global(gname, gtype=actual_type, is_string=False)
-                    applied_protos.append(gname)
-                    print(f"[DB patch] Updated global variable '{gname}' -> {actual_type}")
-
-            # Case 3: Custom Type / Struct Definition
-            elif proto.startswith(("typedef", "struct", "union", "enum")):
-                m = re.search(r'(?:struct|union|enum)\s+([A-Za-z_]\w*)', proto)
-                if m:
-                    tname = m.group(1)
-                    db.add_custom_type(tname, proto)
-                    applied_protos.append(tname)
-                    print(f"[DB patch] Added/Updated custom type '{tname}'")
-
-        if not fixed_code.strip() and not pending_protos and not applied_protos:
-            return False
-
-        # Snapshot everything we might have to roll back.
-        prev_header = open(self.header_path, encoding="utf-8").read()
-        prev_rows = {n: db.get_function_by_name(n) for n, _ in pending_protos}
-
-        # Fabrication check FIRST -- reject before touching DB or header.
-        if fixed_code.strip():
-            fabricated = re.findall(
-                r'^\s*(?:const\s+)?\w+[\w\s*]*\b((?:DAT_|FUN_)[0-9A-Fa-f]+)\s*(?:=|\[|;)',
-                fixed_code, re.MULTILINE)
-            if fabricated:
-                print(f"{RED}[repair] REJECTED: LLM fabricated declaration(s) "
-                      f"for {sorted(set(fabricated))} -- resolver-only names."
-                      f"{RESET}")
-                return False
-
-        try:
-            for name, proto in pending_protos:
-                db.parse_and_upsert_prototype(proto)
-                applied_protos.append(name)
-            db.export_header(os.path.basename(self.header_path))
-            if fixed_code.strip():
-                fabricated = re.findall(
-                    r'^\s*(?:const\s+)?\w+[\w\s*]*\b((?:DAT_|FUN_)[0-9A-Fa-f]+)\s*(?:=|\[|;)',
-                    fixed_code, re.MULTILINE)
-                if fabricated:
-                    print(f"{RED}[repair] REJECTED: LLM fabricated declaration(s) "
-                          f"for binary symbol(s) {sorted(set(fabricated))} -- "
-                          f"these may only be declared by the resolver{RESET}")
-                    return False
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(fixed_code)
-            # THE gate: the (patched header, new code) pair must compile.
-            ok, errors = self.compiler.compile(filepath, self.dir_output)
-            if ok:
-                if applied_protos:
-                    print(f"[DB patch] verified with caller: "
-                          f"{[p for p in applied_protos]}")
-                self.compiler.compile_globals()
-                return True
-            # Failed -> full rollback: DB, header, AND caller code.
-            for name in applied_protos:
-                if prev_rows.get(name):
-                    db.add_or_update_function(*prev_rows[name])
-                else:
-                    db.delete_function(name)
-            with open(self.header_path, "w", encoding="utf-8") as f:
-                f.write(prev_header)
-            if fixed_code.strip():
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(broken_code)
-            print("[repair] patch+code rejected by compiler -- fully rolled back")
-            return False
-        except Exception as e:
-            # Crash safety: same rollback path.
-            for name in applied_protos:
-                if prev_rows.get(name):
-                    db.add_or_update_function(*prev_rows[name])
-                else:
-                    db.delete_function(name)
-            with open(self.header_path, "w", encoding="utf-8") as f:
-                f.write(prev_header)
-            if fixed_code.strip():
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.write(broken_code)
-            print(f"[repair] exception during apply, rolled back: {e}")
-            return False
-
-    def _repair_cycle(self, filepath, errors, filename, attempt, is_cpp):
-        with open(filepath, encoding="utf-8") as f:
-            broken_code = f.read()
-
-        response = self.agent.fix_with_llm(broken_code, errors,
-                                           self.header_path, attempt,
-                                           is_cpp=is_cpp)
-        log_path = os.path.join(self.dir_logs,
-                                f"{filename}_attempt_{attempt}.log")
-        with open(log_path, "w", encoding="utf-8") as lf:
-            lf.write(f"=== COMPILER ERRORS ===\n{errors}\n\n"
-                     f"=== LLM RESPONSE ===\n{json.dumps(response, indent=2)}")
-
-        print(f"\n[{filename}] reasoning: "
-              f"{response.get('reasoning', 'none')[:200]}")
-
-        # All disk writes (header + code) are owned by _apply_repair, so
-        # the (header, code) pair can be verified and rolled back together.
-        return self._apply_repair(filepath, response, broken_code, errors)
-
-
-    # ------------------------------------------------------------------
     def _sync_prototype(self, filepath):
         """Prototype of a file that COMPILED is ground truth -- record it."""
         with open(filepath, encoding="utf-8") as f:
@@ -393,8 +236,8 @@ class CompilerOrchestrator:
 
     # ------------------------------------------------------------------
     def _retire_failed(self, filepath, errors, filename):
-        stem, ext = os.path.splitext(filename)
-        print(f"!!!! Exhausted retries for {filename} !!!!")
+        stem, _ = os.path.splitext(filename)
+        print(f"!!!! Failed to compile {filename} !!!!")
         with open(os.path.join(self.dir_failed, stem + ".err"),
                   "w", encoding="utf-8") as f:
             f.write(errors)

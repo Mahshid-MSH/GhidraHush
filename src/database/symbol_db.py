@@ -144,7 +144,14 @@ class SymbolDB:
 
     @staticmethod
     def _custom_type_kind(definition, name):
-        """'struct'/'union'/'enum' if the definition defines that tag, else 'type'."""
+        """'struct'/'union'/'enum' if the definition defines that tag, else 'type'.
+
+        NOTE: no longer used to choose the SDK-probe candidate kind in
+        export_header() -- see the FIX comment there. Kept as a general
+        classifier in case other tooling wants it; the probe itself always
+        uses the bare identifier ("type") now, since that is the only form
+        our own generated code ever references.
+        """
         m = re.search(r'^\s*typedef\s+(struct|union|enum)\s+' + re.escape(name)
                       + r'\b\s*\{', definition, re.MULTILINE)
         return m.group(1) if m else "type"
@@ -213,6 +220,17 @@ class SymbolDB:
             """, (name, gtype, value_or_expr, 1 if is_string else 0))
             conn.commit()
 
+    def get_global_by_name(self, name):
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT type, value_or_expr, is_string FROM globals WHERE name = ?",
+                (name,),
+            ).fetchone()
+
+    def delete_global(self, name):
+        with self._conn() as conn:
+            conn.execute("DELETE FROM globals WHERE name = ?", (name,))
+
     def add_predeclaration(self, name, decl):
         """Extern declaration emitted into data_globals.c (never the header)."""
         with self._conn() as conn:
@@ -234,6 +252,25 @@ class SymbolDB:
                            "VALUES (?)", (name,))
             cursor.execute("DELETE FROM globals WHERE name = ?", (name,))
             conn.commit()
+
+    def get_custom_type_by_name(self, name):
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT definition FROM custom_types WHERE name = ?", (name,)
+            ).fetchone()
+
+    def restore_custom_type(self, name, definition):
+        """Restore a previously recorded definition during repair rollback."""
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO custom_types (name, definition) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET definition=excluded.definition",
+                (name, definition),
+            )
+
+    def delete_custom_type(self, name):
+        with self._conn() as conn:
+            conn.execute("DELETE FROM custom_types WHERE name = ?", (name,))
 
     def unexclude_global(self, name):
         with self._conn() as conn:
@@ -314,10 +351,11 @@ class SymbolDB:
                                 (name,)).fetchone() is not None
 
     def get_function_by_name(self, name):
-        """Full row, for backup-before-patch / revert logic."""
+        """Return a record compatible with add_or_update_function arguments."""
         with self._conn() as conn:
             return conn.execute(
-                "SELECT name, return_type, parameters FROM functions "
+                "SELECT name, return_type, parameters, is_variadic, func_id "
+                "FROM functions "
                 "WHERE name = ?", (name,)).fetchone()
 
     def delete_function(self, name):
@@ -438,8 +476,18 @@ class SymbolDB:
                         from database.type_probe import probe_type_names
                     except ImportError:
                         from type_probe import probe_type_names
-                    candidates = [(n, self._custom_type_kind(d, n))
-                                  for n, d in custom_types]
+                    kind_by_base = {}
+                    for n, d in custom_types:
+                        base = n[:-5] if n.endswith("__fwd") else n
+                        k = self._custom_type_kind(d, base)
+                        if kind_by_base.get(base, "type") == "type":
+                            kind_by_base[base] = k
+
+                    candidates = []
+                    for base, k in kind_by_base.items():
+                        candidates.append((base, "type"))
+                        if k in ("struct", "union", "enum"):
+                            candidates.append((base, k))
                     elisions = probe_type_names(
                         candidates, probe_compiler, preamble,
                         cache_get=self.get_probe_statuses_by_key,
@@ -470,20 +518,31 @@ class SymbolDB:
 
         elided_count = 0
         for name, definition in custom_types:
-            status = elisions.get((name, self._custom_type_kind(definition, name)))
-            if status in ("sdk", "macro"):
-                kind = self._custom_type_kind(definition, name)
-                if status == "sdk" and kind in ("struct", "union", "enum"):
-                    # Tag-only identity alias: keeps bare-name usage legal
-                    # while deferring the layout to the SDK. Identical
-                    # typedef redefinition is legal in C11/GNU.
-                    lines.append(f"typedef {kind} {name} {name}; "
-                                 f"/* deferred to <windows.h> */")
-                else:
-                    lines.append(f"/* elided '{name}': already provided by "
-                                 f"SDK headers ({status}) */")
+            is_fwd = name.endswith("__fwd")
+            base = name[:-5] if is_fwd else name
+            kind = kind_by_base.get(base, "type")
+            bare_status = elisions.get((base, "type"))
+            tag_status = (elisions.get((base, kind))
+                         if kind in ("struct", "union", "enum") else None)
+
+            if bare_status in ("sdk", "macro"):
+                lines.append(f"/* elided '{name}': already provided by "
+                             f"SDK headers ({bare_status}) */")
                 elided_count += 1
                 continue
+
+            if tag_status in ("sdk", "macro"):
+                if is_fwd:
+
+                    lines.append(definition)
+                else:
+                    lines.append(f"/* elided '{name}': tag already provided "
+                                 f"by SDK headers ({tag_status}); "
+                                 f"'{name}__fwd' supplies the bare-name "
+                                 f"alias for it */")
+                    elided_count += 1
+                continue
+
             lines.append(definition)
         if elided_count:
             print(f"  Elided {elided_count} SDK-provided type definition(s) "
@@ -577,7 +636,7 @@ class SymbolDB:
             else:
                 val = value_or_expr if value_or_expr is not None else "0"
                 if '[' in gtype:
-                    if not val.strip().startswith("{"):
+                    if not val.strip().startswith(("{", '"')):
                         val = f"{{{val}}}"
                     base_type, array_part = gtype.split('[', 1)
                     lines.append(f"{base_type.strip()} {name}[{array_part} "
@@ -594,7 +653,9 @@ class SymbolDB:
             lines.append("static void __attribute__((constructor)) data_globals_apply_fixups(void)")
             lines.append("{")
             for obj, off, width, expr in fixups:
-                lines.append(f"    {{ uintptr_t v = (uintptr_t)({expr}); "
+
+                w_type = self.WIDTH_TO_TYPE.get(width, 'uint64_t')
+                lines.append(f"    {{ {w_type} v = ({w_type})(uintptr_t)({expr}); "
                              f"memcpy((char *)&{obj} + {off}, &v, {width}); }}")
             lines.append("}")
 

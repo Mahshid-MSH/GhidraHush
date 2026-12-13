@@ -7,17 +7,10 @@ from dotenv import load_dotenv, set_key
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
 
-from ghidra_scripts.function_extractor import extract_functions
-
 from llm.c_code_enhancer import CCodeEnhancer
-from ghidra_scripts.dump_global_values import generate_global_files
-from utils.add_missing_globals import add_missing_values
-from llm.evasion_techniques import (
-    DefensiveEvasion,
-    validate_technique_parameters,
-)
 from compiler.orchestrator import CompilerOrchestrator
 from Auxiliary.run_evaluation import evaluate_workspace, prepare_executable_dirs
+from utils.terminal_ui import title, step, success, warning, error, key_value, summary, rule
 
 
 class Colors:
@@ -36,12 +29,19 @@ STAGES = {
     1: "Extract functions from binary (Ghidra)",
     2: "Extract global variables & data (Ghidra)",
     3: "Beautify & refactor extracted code (LLM)",
-    4: "Compile, repair & resolve missing symbols (gcc/g++)",
-    5: "Apply defensive evasion techniques",
+    4: "Resolve missing symbols & compile (gcc/g++)",
+    5: "Apply diversification techniques",
     6: "Evaluate fixed and generated binaries (CAPE / VirusTotal)",
 }
 
 ENV_PATH = os.path.abspath(".env")
+
+
+def _start_ghidra():
+    """Start PyGhidra only for pipeline stages that access the Ghidra project."""
+    import pyghidra
+
+    pyghidra.start("-Xmx8g")
 
 
 def parse_args():
@@ -77,15 +77,18 @@ def run_pipeline():
 
     model_name = os.environ.get("LLM_MODEL", "deepseek-coder-v2")
 
-    print(f"\n{Colors.HEADER}{Colors.BOLD}Running Stage {start_stage}: {STAGES[start_stage]}{Colors.RESET}")
-    print(f"{Colors.HEADER}" + "=" * 60 + f"{Colors.RESET}")
+    title(STAGES[start_stage], stage=start_stage)
+    key_value("Workspace", workspace_dir)
+    key_value("Executable", input_exe_path)
 
-    def print_stage(num, title):
-        print(f"\n{Colors.BLUE}{Colors.BOLD}▶ Stage {num}: {title}{Colors.RESET}")
+    def print_stage(num, text):
+        title(text, stage=num)
 
     if start_stage == 1:
         print_stage(1, STAGES[1])
         try:
+            from ghidra_scripts.function_extractor import extract_functions
+
             extract_functions(input_exe_path, workspace_dir=workspace_dir)
             mark_stage_complete(1)
             print(
@@ -103,6 +106,9 @@ def run_pipeline():
     elif start_stage == 2:
         print_stage(2, STAGES[2])
         try:
+            _start_ghidra()
+            from ghidra_scripts.dump_global_values import generate_global_files
+
             generate_global_files(input_exe_path, workspace_dir=workspace_dir)
             mark_stage_complete(2)
             print(f"{Colors.GREEN}Stage 2 completed successfully.{Colors.RESET}")
@@ -138,17 +144,21 @@ def run_pipeline():
             sys.exit(1)
 
     elif start_stage == 4:
+        print_stage(4, STAGES[4])
+        step(1, "Resolving missing symbols")
         try:
+            _start_ghidra()
+            from utils.add_missing_globals import add_missing_values
+
             add_missing_values(workspace_dir=workspace_dir, path_to_binary=input_exe_path)
             orch = CompilerOrchestrator(
-                model_name=model_name,
-                base_url=os.environ.get("LLM_BASE_URL"),
-                max_retries=int(os.environ.get("COMPILE_MAX_RETRIES", "3")),
                 workspace_dir=workspace_dir,
                 binary_name=os.path.basename(input_exe_path),
             )
+            step(2, "Preflighting shared globals and headers")
             orch.process_directory(os.path.join(workspace_dir, "processed_functions"))
             mark_stage_complete(4)
+            success("Stage 4 completed")
         except Exception as e:
             print(
                 f"{Colors.RED}{Colors.BOLD}Fatal error in Stage 4:"
@@ -159,8 +169,14 @@ def run_pipeline():
 
     elif start_stage == 5:
         print_stage(5, STAGES[5])
+        step(1, "Selecting source files")
         try:
-            evader = DefensiveEvasion(model_name=model_name)
+            from llm.evasion_techniques import (
+                DiversificationTechniques,
+                validate_technique_parameters,
+            )
+
+            diversifier = DiversificationTechniques(model_name=model_name)
             source_dir = os.path.join(workspace_dir, "processed_functions")
             compiled_dir = os.path.join(workspace_dir, "compiled_successfully")
             source_extensions = (".c", ".cpp", ".cc", ".cxx")
@@ -180,7 +196,7 @@ def run_pipeline():
                 )
             exe_name = os.path.basename(input_exe_path)
 
-            techniques_env = os.environ.get("EVASION_TECHNIQUES", "")
+            techniques_env = os.environ.get("DIVERSIFICATION_TECHNIQUES", "")
             if techniques_env:
                 techniques = [t.strip() for t in techniques_env.split(",") if t.strip()]
                 print(f"{Colors.CYAN}Applying selected techniques: {', '.join(techniques)}{Colors.RESET}")
@@ -189,15 +205,16 @@ def run_pipeline():
                 techniques = ['junk_code_insertion', 'stack_string_xor_obfuscation']
 
             try:
-                param_map = json.loads(os.environ.get("EVASION_PARAMS", "{}"))
+                param_map = json.loads(os.environ.get("DIVERSIFICATION_PARAMS", "{}"))
             except json.JSONDecodeError as exc:
-                raise ValueError("EVASION_PARAMS must contain valid JSON") from exc
+                raise ValueError("DIVERSIFICATION_PARAMS must contain valid JSON") from exc
             if not isinstance(param_map, dict):
-                raise ValueError("EVASION_PARAMS must be a JSON object")
+                raise ValueError("DIVERSIFICATION_PARAMS must be a JSON object")
             for technique, params in param_map.items():
                 validate_technique_parameters(technique, params)
 
-            evader.process_directory_with_scoring(
+            step(2, "Generating diversified variants")
+            diversifier.process_directory_with_scoring(
                 processed_dir=source_dir,
                 workspace_dir=workspace_dir,
                 exe_name=exe_name,
@@ -205,7 +222,7 @@ def run_pipeline():
                 param_map=param_map,
             )
             mark_stage_complete(5)
-            print(f"{Colors.GREEN}Stage 5 completed successfully.{Colors.RESET}")
+            success("Stage 5 completed — diversified variants generated")
         except Exception as e:
             print(
                 f"{Colors.RED}{Colors.BOLD}Fatal error in Stage 5:"

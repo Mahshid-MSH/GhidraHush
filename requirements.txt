@@ -1,11 +1,29 @@
-ollama
-pyghidra
-pycparser
-pefile
-matplotlib 
-python-dotenv
-PyYAML
-openpyxl>=3.0.0
-pandas
-openai
-requests
+# Runtime dependency lock for the Docker target (CPython 3.11, Linux).
+# Direct dependencies
+openai==3.49.0
+openpyxl==3.1.5
+pycparser==3.12
+pyghidra==3.2.0
+python-dotenv==1.2.4
+requests==2.34.2
+
+# Resolved transitive dependencies
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+charset-normalizer==3.5.2
+et_xmlfile==2.0.0
+h11==0.16.0
+httpcore2==2.16.0
+httpx2==2.16.0
+idna==3.20
+jiter==0.19.0
+jpype1==1.7.1
+packaging==26.3
+pydantic==2.14.3
+pydantic_core==2.50.4
+sniffio==1.3.1
+truststore==0.10.5
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0

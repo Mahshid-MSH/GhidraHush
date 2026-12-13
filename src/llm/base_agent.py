@@ -12,14 +12,14 @@ class BaseLLMAgent:
     """
     Core LLM Orchestration Wrapper.
     """
-
+    DEFAULT_MAX_TOKENS = 128000  
     BASE_AGENT_VERSION = "v4-fixed-options"
 
     def __init__(
         self,
         model_name: Optional[str] = None,
         base_url: Optional[str] = None,
-        delay_between_requests: Optional[float] = 40,
+        delay_between_requests: Optional[float] = 0,
     ) -> None:
         """
         Initializes the API client with graceful fallbacks.
@@ -52,25 +52,14 @@ class BaseLLMAgent:
 
         return original_code
 
-    def _completion_kwargs(
-        self, prompt: str, temperature: float, options: Optional[dict[str, Any]]
-    ) -> dict[str, Any]:
-        """
-        Constructs the payload sent to the OpenAI-compatible API,
-        properly respecting passed options (like max_tokens).
-        """
+    def _completion_kwargs(self, prompt, temperature, options):
         opts = options or {}
         kw = {
             "model": self.model_name,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": temperature,
+            "max_tokens": opts.get("max_tokens", self.DEFAULT_MAX_TOKENS),
         }
-
-        # Allow overriding max_tokens safely (defaulting to a safer 4096 for code)
-        max_tokens = opts.get("max_tokens", int(os.environ.get("LLM_MAX_TOKENS", "4096")))
-        if max_tokens:
-            kw["max_tokens"] = max_tokens
-
         return kw
 
     def stream_prompt(
@@ -189,7 +178,7 @@ class BaseLLMAgent:
             # Truncated code is incomplete; preserve the original instead.
             print(
                 f"  [LLM] reply TRUNCATED at the token limit for {base_name}; "
-                "keeping the input unchanged (raise LLM_MAX_TOKENS to allow "
+                "keeping the input unchanged (raise local_context_struct_packaging to allow "
                 "longer output)"
             )
             return original_code

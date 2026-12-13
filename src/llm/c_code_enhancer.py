@@ -250,15 +250,29 @@ class CCodeEnhancer(BaseLLMAgent):
             print(f"No source files found in {input_dir}")
             return []
 
+        output_dir = os.path.join(workspace_dir, "processed_functions")
+        os.makedirs(output_dir, exist_ok=True)
         file_map = {os.path.splitext(os.path.basename(f))[0]: f for f in found_files}
         func_names = list(file_map.keys())
 
-        # Load Ghidra call graph definitions
-        graph_path = os.path.join(input_dir, "call_graph.json")
+        # Stage 1 stores each graph beside that binary's recursively extracted
+        # source files, not at the extracted_functions parent directory.
         call_graph = {}
-        if os.path.exists(graph_path):
-            with open(graph_path, "r", encoding="utf-8") as f:
-                call_graph = json.load(f)
+        graph_paths = {os.path.join(input_dir, "call_graph.json")}
+        graph_paths.update(
+            os.path.join(os.path.dirname(source_path), "call_graph.json")
+            for source_path in found_files
+        )
+        for graph_path in sorted(graph_paths):
+            if os.path.isfile(graph_path):
+                with open(graph_path, "r", encoding="utf-8") as f:
+                    call_graph.update(json.load(f))
+
+        # Stage 4's compiler looks for the graph beside processed sources.
+        if call_graph:
+            with open(os.path.join(output_dir, "call_graph.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(call_graph, f, indent=2)
 
         db = SymbolDB(workspace_dir=workspace_dir)
         results = []

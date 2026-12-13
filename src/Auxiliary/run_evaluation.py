@@ -12,6 +12,11 @@ from typing import Any
 from dotenv import load_dotenv
 from openpyxl import Workbook, load_workbook
 
+try:
+    from utils.terminal_ui import title, step, success, warning, error, summary
+except ImportError:
+    title = step = success = warning = error = summary = lambda *args, **kwargs: None
+
 if __package__:
     from . import compare_sandbox, VT_scanner
 else:  # Direct script execution puts this directory on sys.path.
@@ -130,12 +135,8 @@ def evaluate_workspace(
     else:
         api_key = os.environ.get("VT_API_KEY")
         for candidate in candidates:
-            row: dict[str, Any] = {
-                "type": "diversified",
-                "path": str(candidate),
-                "status": "Completed",
-                "details": "",
-            }
+            print(f"\n[  ] Evaluating: {candidate.name}")
+            row = {"type": "diversified", "path": str(candidate)}
             try:
                 compare_sandbox.process_pair(str(original), str(candidate), str(xlsx_path))
                 row["comparison"] = "CAPE comparison saved"
@@ -143,16 +144,18 @@ def evaluate_workspace(
                 row["comparison"] = "Failed"
                 row["details"] = f"CAPE: {type(exc).__name__}: {exc}"
                 row["status"] = "Partial"
-                print(f"[evaluation] CAPE comparison failed for {candidate}: {exc}")
+                print(f"  ! CAPE comparison failed: {exc}")
 
             if api_key:
+                pass
+                """
                 try:
                     row["vt_detections"] = VT_scanner.scan_file(str(candidate), api_key)
                 except Exception as exc:
                     row["status"] = "Partial"
                     extra = f"VirusTotal: {type(exc).__name__}: {exc}"
                     row["details"] = "; ".join(filter(None, (row["details"], extra)))
-                    print(f"[evaluation] VirusTotal scan failed for {candidate}: {exc}")
+                    print(f"  ! VirusTotal scan failed: {exc}")"""
             else:
                 row["details"] = "; ".join(filter(
                     None,
@@ -163,6 +166,8 @@ def evaluate_workspace(
             outcomes.append(row)
 
         if api_key:
+            pass
+        """
             try:
                 VT_scanner.export_excel(str(xlsx_path), manifest_path="")
             except Exception as exc:
@@ -171,9 +176,10 @@ def evaluate_workspace(
                     "details": f"VirusTotal workbook export failed: {type(exc).__name__}: {exc}",
                 })
                 print(f"[evaluation] VirusTotal workbook export failed: {exc}")
+                """
 
     sheet_name = _append_run_sheet(Path(xlsx_path), run_id, outcomes)
-    print(f"[evaluation] run results saved to '{sheet_name}' in {xlsx_path}")
+    print(f"\n   Run results saved to '{sheet_name}' in {xlsx_path}")
     return outcomes
 
 

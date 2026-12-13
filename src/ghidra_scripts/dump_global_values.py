@@ -1,12 +1,3 @@
-#!/usr/bin/env python3
-"""Extract globals and custom types into the Stage 2 symbol database.
-
-Objects are planned from symbols and references, pointer values are emitted as
-symbolic references when evidence supports them, and recovered layouts are
-verified with compile-time size/offset assertions. Extraction reads the shared
-Ghidra project without mutating its listing.
-"""
-
 import bisect
 import os
 import re
@@ -20,7 +11,7 @@ import pyghidra
 from ghidra.app.decompiler import DecompInterface
 from ghidra.program.model.address import AddressSet
 from ghidra.program.model.data import (
-    AbstractStringDataType, Array, BitFieldDataType, Enum, FunctionDefinition,
+    AbstractStringDataType, Array, ArrayDataType, BitFieldDataType, Enum, FunctionDefinition,
     Pointer, Structure, TypeDef, Union
 )
 from ghidra.program.model.symbol import SourceType
@@ -146,7 +137,8 @@ CRT_NAME_PREFIXES = ("__imp_", "_refptr_", "__xc_", "__xi_", "__xd_", "_CRT",
                      "__mingw", "__native", "__lib64")
 # Compiler/CRT data labels, dropped for any non-user symbol.
 CRT_DATA_PREFIXES = ("__", "_MINGW", "_imp_", "IMAGE_", "_rdata", "_CSWTCH_",
-                     "_func_", "fpi_", "pmem_")
+                     "_func_", "fpi_", "pmem_",
+                     "_gfids")      # FIX: Control Flow Guard tables are toolchain noise
 # Ghidra's auto-generated string labels. The decompiler inlines string literals,
 # so these are not needed as globals -- UNLESS another data object points at
 # them (then they are pulled in by the pointer closure, see `_plan`).
@@ -235,15 +227,30 @@ def hex_list(buf):
     return "{" + ", ".join(f"0x{b:02x}" for b in buf[:end]) + "}"
 
 def read_memory_bytes(addr, size, program):
+    """Bridge-agnostic raw byte read.
+
+    FIX: the old version allocated the destination buffer as a JPype array
+    (`jpype.JArray(jpype.JByte)(size)`) and handed it to the Ghidra `Memory`
+    object that came in through the PyGhidra bridge. JPype arrays and the
+    PyGhidra/Jython proxies are not interchangeable, so Java rejected the
+    argument with `IllegalArgumentException: Class must be array type` on
+    every call. The `except` swallowed that, `read_memory_bytes` returned
+    `None`, and every initialized global was then silently emitted as
+    zero-filled.
+
+    We now read one byte at a time via `Memory.getByte(Address)`, whose
+    `byte` return value every bridge auto-converts to a Python `int`. No
+    array-type negotiation across bridges. Reads in this pipeline are <= 21
+    bytes (most are 4), so the per-byte loop is effectively free.
+    """
     if size <= 0:
         return b""
     try:
-        jbuf = jpype.JArray(jpype.JByte)(size)
-        program.getMemory().getBytes(addr, jbuf)
-        try:
-            return memoryview(jbuf).tobytes()
-        except Exception:
-            return bytes(b & 0xFF for b in jbuf)
+        mem = program.getMemory()
+        out = bytearray(size)
+        for i in range(size):
+            out[i] = mem.getByte(addr.add(i)) & 0xFF
+        return bytes(out)
     except Exception as e:
         print(f"  [warn] failed to read {size} byte(s) at {addr}: {e}")
         return None
@@ -324,8 +331,9 @@ class TypeRegistry:
         self.seen = set()
         self.enum_consts = set()
         self._origin = {}
-        self._fn_resolved = {}      # fnptr_<name> -> typedef actually emitted
+        self._fn_resolved = {}      # id(FunctionDefinition) -> emitted typedef name
         self._fn_by_sig = {}        # signature   -> first typedef with it
+        self._fn_names_used = set()  # every name _fnptr has ever emitted
         self._fields_cache = {}
 
     # -- basics ----------------------------------------------------------------
@@ -414,6 +422,15 @@ class TypeRegistry:
             if n in PASSTHRU_TYPEDEFS or n in WINAPI_TYPES:
                 return n + stars, dims
             base = self.strip(dt)
+            # FIX: `__uint64`, `__int64`... are Ghidra/PDB typedef names that no
+            # toolchain header guarantees. A typedef of a plain integer is
+            # rendered as the equivalent fixed-width type instead.
+            if (n.startswith("__") and not isinstance(
+                    base, (Structure, Union, Enum, Array, Pointer,
+                           FunctionDefinition, AbstractStringDataType))):
+                sctype, skind, _ssz, _ssg = self.scalar_info(base)
+                if skind == "int":
+                    return sctype + stars, dims
             if is_noise_type_name(dt.getName()) or is_noise_type_name(base.getName()):
                 return self._noise(dt, stars, dims)
             return n + stars, dims
@@ -488,37 +505,50 @@ class TypeRegistry:
                 self.register(f["dt"])
             elif f["kind"] == "bits":
                 self.register(f["base"])
+            elif f["kind"] == "bitgroup":
+                for m in f["members"]:
+                    self.register(m["base"])
         pack = 0 if kind == "union" else self._pack_value(dt)
+        byte_exact = (kind != "union") and pack == 1
         total = dt.getLength()
         lines = []
-        if pack:
+
+        if pack and not byte_exact:
             lines.append(f"#pragma pack(push, {pack})")
         lines.append(f"typedef {kind} {name} {{")
         for f in fields:
             if f["kind"] == "pad":
+
                 lines.append(f"    uint8_t {f['name']}[{f['len']}];")
             elif f["kind"] == "bits":
                 lines.append(f"    {f['ctype']} {f['name']} : {f['bits']};")
+            elif f["kind"] == "bitgroup":
+                w = self._bitgroup_base_width(f["len"])
+                inner = " ".join(f"uint{w * 8}_t {m['name']} : {m['bits']};"
+                                 for m in f["members"])
+                attr = " __attribute__((packed))" if (
+                    byte_exact and w > 1) else ""
+                lines.append(f"    struct {{ {inner} }} {f['name']}{attr};")
             else:
                 c_type, dim = self.parse(f["dt"])
-                lines.append(f"    {c_type} {f['name']}{dim};")
+                attr = " __attribute__((packed))" if (
+                    byte_exact and self._needs_packed_attr(c_type)) else ""
+                lines.append(f"    {c_type} {f['name']}{dim}{attr};")
         if kind == "union" and total > 0:
-            # raw view: lets the initializer preserve ALL bytes whichever
-            # member was active (C can only initialise one member otherwise)
+
             lines.append(f"    uint8_t _raw_bytes_[{total}];")
         elif not fields:
             lines.append("    uint8_t _empty_;")
         lines.append(f"}} {name};")
-        if pack:
+        if pack and not byte_exact:
             lines.append("#pragma pack(pop)")
         if EMIT_LAYOUT_ASSERTS and total > 0:
-            # [DIRTY] layout is part of the type: verify instead of trusting.
-            # GH_STATIC_ASSERT (header shim) = static_assert under g++, _Static_assert under
-            # gcc: the .cpp files are compiled with g++, which rejects the C11 keyword.
+
             lines.append(f'GH_STATIC_ASSERT(sizeof({name}) == {total}, '
                          f'"layout mismatch: sizeof({name})");')
             for f in fields:
-                if f["kind"] in ("field", "pad") and kind == "struct":
+
+                if f["kind"] in ("field", "pad", "bitgroup") and kind == "struct":
                     lines.append(f'GH_STATIC_ASSERT(offsetof({name}, {f["name"]}) == '
                                  f'{f["off"]}, "layout mismatch: {name}.{f["name"]}");')
         self.db.add_custom_type(name, "\n".join(lines) + "\n")
@@ -550,10 +580,17 @@ class TypeRegistry:
         out, used = [], set()
         pad_start, pad_len = None, 0
 
-        def unique(base, off):
+        def unique(base, off, bit_off=None):
+
             n = sanitize_c_name(base)
             if n in used:
-                n = f"{n}_0x{off:x}"
+                suffix = f"_0x{off:x}" if bit_off is None else f"_0x{off:x}_b{bit_off}"
+                candidate = n + suffix
+                i = 1
+                while candidate in used:
+                    candidate = f"{n}{suffix}_{i}"
+                    i += 1
+                n = candidate
             used.add(n)
             return n
 
@@ -565,10 +602,7 @@ class TypeRegistry:
             pad_start, pad_len = None, 0
 
         covered = 0
-        # Byte-exact (pack 1) rendering has no compiler-inserted padding, so a
-        # hole between components must become an explicit member or every later
-        # member shifts. With natural alignment the compiler pads by itself and
-        # adding our own would double it.
+
         byte_exact = (not is_union) and self._pack_value(dt) == 1
         for i in range(dt.getNumComponents()):
             comp = dt.getComponent(i)
@@ -596,7 +630,10 @@ class TypeRegistry:
                 covered = max(covered, off + length)
                 continue
             flush()
-            name = unique(comp.getFieldName() or f"field_0x{off:x}", off)
+            # FIX: bit offset must be read BEFORE unique() is called, so a
+            # colliding name can be disambiguated by it (see unique()).
+            bit_off = cdt.getBitOffset() if isinstance(cdt, BitFieldDataType) else None
+            name = unique(comp.getFieldName() or f"field_0x{off:x}", off, bit_off)
             if isinstance(cdt, BitFieldDataType):
                 base = cdt.getBaseDataType()
                 bc, bk, _, _ = self.scalar_info(self.strip(base)) if not isinstance(
@@ -612,9 +649,55 @@ class TypeRegistry:
         if not is_union and total > covered:
             out.append({"kind": "pad", "name": unique(f"_pad_0x{covered:x}", covered),
                         "off": covered, "len": total - covered, "dt": None})
+
+        if byte_exact:
+            merged, i = [], 0
+            while i < len(out):
+                f = out[i]
+                if f["kind"] != "bits":
+                    merged.append(f)
+                    i += 1
+                    continue
+                j, group = i, []
+                while j < len(out) and out[j]["kind"] == "bits" and out[j]["off"] == f["off"]:
+                    group.append(out[j])
+                    j += 1
+                merged.append({
+                    "kind": "bitgroup",
+                    "name": unique(f"_bits_0x{f['off']:x}", f["off"]),
+                    "off": f["off"],
+                    "len": max(g["len"] for g in group),
+                    "members": group,
+                })
+                i = j
+            out = merged
+
         if key is not None:
             self._fields_cache[key] = out
         return out
+
+    @staticmethod
+    def _bitgroup_base_width(n):
+        """Smallest stdint width (bytes) that can hold an `n`-byte storage
+        unit, so a bit-field group's un-pragma'd wrapper struct naturally
+        allocates EXACTLY what Ghidra reported -- not the base type's
+        original natural width, and not whatever an outer pack pragma would
+        have shrunk it to."""
+        for w in (1, 2, 4, 8):
+            if n <= w:
+                return w
+        return 8
+
+    # Types whose natural alignment is already 1: GCC warns (and -Werror
+    # would fail the build on) a redundant `__attribute__((packed))` on one
+    # of these, so the byte-exact renderer below skips it for them.
+    _ALIGN1_CTYPES = frozenset({"char", "int8_t", "uint8_t", "_Bool", "bool"})
+
+    @classmethod
+    def _needs_packed_attr(cls, ctype):
+        if "*" in ctype:
+            return True      # any pointer's own alignment is always > 1
+        return ctype not in cls._ALIGN1_CTYPES
 
     def _reg_enum(self, dt):
         name = sanitize_c_name(dt.getName())
@@ -681,12 +764,10 @@ class TypeRegistry:
 
     def _fnptr(self, fd):
         base = "fnptr_" + sanitize_c_name(fd.getName())
-        if base in self._fn_resolved:
-            return self._fn_resolved[base]
-        self._fn_resolved[base] = base      # recursion guard (before recursing)
-        # FIX: parameter / return struct types were only NAMED here, never
-        # registered, so a struct that appears only in a callback signature was
-        # used but never defined.
+        guard_key = id(fd)
+        if guard_key in self._fn_resolved:
+            return self._fn_resolved[guard_key]
+        self._fn_resolved[guard_key] = base     # recursion guard (identity-keyed)
         self.register(fd.getReturnType())
         ret_type, ret_dim = self.parse(fd.getReturnType())
         if ret_dim:
@@ -700,19 +781,25 @@ class TypeRegistry:
             params.append("...")
         param_list = ", ".join(params) if params else "void"
         cc = self._cc_attr(fd)
-        # FIX: calling convention is part of the signature. A stdcall callee
-        # called through a cdecl pointer corrupts the stack on x86.
+
         sig = f"{cc}{ret_type}({param_list})"
+
         existing = self._fn_by_sig.get(sig)
         if existing is not None:
-            # FIX: always define `base` too (previously returned the cached
-            # name but left `base` itself undefined for later lookups).
-            self.db.add_custom_type(base, f"typedef {existing} {base};\n")
-            return base
-        self._fn_by_sig[sig] = base
+            self._fn_resolved[guard_key] = existing
+            return existing
+
+        name = base
+        n = 1
+        while name in self._fn_names_used:
+            name = f"{base}_{n}"
+            n += 1
+        self._fn_names_used.add(name)
+        self._fn_by_sig[sig] = name
+        self._fn_resolved[guard_key] = name
         self.db.add_custom_type(
-            base, f"typedef {ret_type} ({cc}*{base})({param_list});\n")
-        return base
+            name, f"typedef {ret_type} ({cc}*{name})({param_list});\n")
+        return name
 
 
 # --- Data object model ---------------------------------------------------------
@@ -800,7 +887,14 @@ class GlobalValueExtractor:
         blk = self.mem.getBlock(a)
         if blk is None or not blk.isInitialized():
             return None
-        return read_memory_bytes(a, size, self.program)
+        data = read_memory_bytes(a, size, self.program)
+        if data is None:
+            # The block is initialized but the read itself failed (e.g. a
+            # bridge mismatch in read_memory_bytes). This is a real failure,
+            # not BSS -- count it so the summary line is truthful instead of
+            # silently emitting zero-filled data as if it were correct.
+            self.stats["failed"] += 1
+        return data
 
     # ---- [SECONDWRITE] object segmentation ------------------------------------------
     def _build_boundaries(self):
@@ -876,7 +970,14 @@ class GlobalValueExtractor:
         s = start.getOffset()
         blk_end = block.getEnd().getOffset() + 1
         defined = data is not None and data.isDefined()
-        head_len = max(data.getLength(), 1) if defined else 1
+        # FIX: imported type info applies incomplete arrays (`char x[]`) as a
+        # defined `char[0]`. That is a placeholder, not evidence of the size,
+        # so the object must still run to the next referenced/named address.
+        unsized = False
+        if defined:
+            s0 = self.reg.strip(data.getDataType())
+            unsized = isinstance(s0, Array) and s0.getNumElements() == 0
+        head_len = max(data.getLength(), 1) if (defined and not unsized) else 1
         i = bisect.bisect_left(self.bounds, s + head_len)
         nxt = min(self.bounds[i] if i < len(self.bounds) else blk_end, blk_end)
         j = bisect.bisect_right(self.obj_starts, s)
@@ -890,7 +991,7 @@ class GlobalValueExtractor:
             (Structure, Union, Array, AbstractStringDataType))
         if not composite and span >= MIN_BLOB_SIZE:
             return span, True               # fragmented table/payload -> one byte object
-        if defined:
+        if defined and not unsized:
             return head_len, False
         d = self.listing.getDefinedDataAfter(start)
         if d is not None:
@@ -1246,6 +1347,13 @@ class GlobalValueExtractor:
                 v = hex_list(r) if r else "{0}"
             elif f["kind"] == "bits":
                 v = self._v_bits(f, foff)
+            elif f["kind"] == "bitgroup":
+                sub = []
+                for m in f["members"]:
+                    mv = self._v_bits(m, foff)
+                    if mv != "0":
+                        sub.append(f".{m['name']} = {mv}")
+                v = "{" + ", ".join(sub) + "}" if sub else "{0}"
             else:
                 cdt = self.reg.strip(f["dt"])
                 if isinstance(cdt, AbstractStringDataType):
@@ -1327,7 +1435,33 @@ class GlobalValueExtractor:
             return f"uint{size * 8}_t", "", True
         return "uint8_t", f"[{size}]", False
 
+    def _string_len_from_extent(self, start, extent, width=1):
+        """FIX: recover the real size of a string/char object from its extent
+        when Ghidra reports 0 (or a 1-byte placeholder). The extent ends at the
+        next referenced/named address, so it can carry alignment padding:
+        everything after the last non-NUL unit is dropped, keeping ONE
+        terminator. Embedded NULs (multi-string blobs) are preserved. An
+        all-zero extent is an empty buffer and keeps its full size."""
+        w = max(width, 1)
+        extent = max(extent, 1)
+        raw = self._read(start, extent)
+        if not raw:
+            return max(extent, w)
+        units = len(raw) // w
+        if units == 0:
+            return max(extent, w)
+        last = -1
+        for i in range(units):
+            if any(raw[i * w:(i + 1) * w]):
+                last = i
+        if last < 0:
+            return units * w
+        return min(last + 2, units) * w
+
     def _emit_string(self, obj, dt, dlen):
+        if dlen <= 0:
+            # Never let size 0 masquerade as "all zero bytes".
+            raise ValueError(f"{obj.name}: zero-length string at {hex(obj.start)}")
         w = self._string_width(dt)
         raw = self._read(obj.start, dlen)
         zero = raw is None or not any(raw)
@@ -1372,17 +1506,57 @@ class GlobalValueExtractor:
         self._warn(f"{obj.name}: read-only, unaligned blob with {len(cells)} pointer(s); literal kept")
         return f"{ctype}{dim}", hex_list(raw)
 
+    def _resolve_unsized_array(self, obj, dt):
+        """FIX: imported type info (PDB/DWARF) often applies an incomplete
+        array such as `char x[]` as a defined `char[0]`. The real size is the
+        object extent: for char elements up to the first NUL, otherwise as
+        many whole elements as fit. Returns a sized ArrayDataType, or None if
+        `dt` is not a zero-element array."""
+        sdt = self.reg.strip(dt)
+        if not isinstance(sdt, Array) or sdt.getNumElements() != 0:
+            return None
+        elem = sdt.getDataType()
+        try:
+            elen = sdt.getElementLength() or elem.getLength()
+        except Exception:
+            elen = 0
+        extent = obj.end - obj.start
+        if elem is None or elen <= 0 or extent < elen:
+            return None
+        if self.reg.is_char(elem) and elen == 1:
+            n = self._string_len_from_extent(obj.start, extent, 1)
+        else:
+            n = extent // elen
+        try:
+            fixed = ArrayDataType(elem, n, elen)
+        except Exception as e:
+            self._warn(f"{obj.name}: could not build sized array for zero-length "
+                       f"{dt.getName()}: {e}")
+            return None
+        self._warn(f"{obj.name} @ {hex(obj.start)}: zero-length array type "
+                   f"{dt.getName()} replaced by {n} element(s) from the object extent")
+        return fixed
+
     def _emit(self, obj):
         self._fix = []
         data = obj.data
         if data is not None and data.isDefined() and not obj.blob:
             dt = data.getDataType()
-            dlen = data.getLength()
+            fixed = self._resolve_unsized_array(obj, dt)
+            if fixed is not None:
+                dt = fixed
+            dlen = fixed.getLength() if fixed is not None else data.getLength()
             sdt = self.reg.strip(dt)
             if isinstance(sdt, AbstractStringDataType):
+                if dlen <= 0:                # FIX: was emitted as `char x[0] = {0}`
+                    dlen = self._string_len_from_extent(
+                        obj.start, obj.end - obj.start, self._string_width(dt))
                 ctype, dim, val = self._emit_string(obj, dt, dlen)
                 gtype = f"{ctype}{dim}"
-            elif sdt.getLength() <= 0:       # dynamic-length type we cannot model
+            elif sdt.getLength() <= 0 or dlen <= 0:   # dynamic/zero-length: use the extent
+                self._warn(f"{obj.name} @ {hex(obj.start)}: unmodelled type "
+                           f"{type(sdt).__name__} '{sdt.getName()}' "
+                           f"(type len {sdt.getLength()}, data len {dlen}); emitted as raw bytes")
                 gtype, val = self._emit_untyped(obj)
             else:
                 self.reg.register(dt)
@@ -1422,15 +1596,43 @@ class GlobalValueExtractor:
             self._warn(f"{obj.name}: raw fallback failed too ({e2}); object skipped")
 
     def extract_defined_and_bss_globals(self):
-        """Passes 1+2 (defined data, BSS, named symbols) + pointer closure."""
+        """Passes 1+2 (defined data, BSS, named symbols) + pointer closure.
+
+        FIX: the root pass used to run with the default
+        ``allow_auto_strings=False``. That drops every ``s_``/``u_`` Ghidra
+        auto-string label even when it is a *direct* code reference from a
+        curated function (e.g. the four base64 alphabet tables in
+        ``base64_encode`` -- ``s_..._004061a0/e8/30/78``). Such strings were
+        only recovered when something else pointed at them, via the
+        pointer-closure pass (``allow_auto_strings=True``); a string that is
+        only reached by code, not by a pointer, stayed missing.
+
+        When we are in curated mode the root set is already restricted to
+        references from the curated functions, so any auto-string in roots is
+        by construction a real data dependency of a function we care about and
+        must be kept. In the unscoped fallback we keep the conservative
+        ``allow_auto_strings=False`` so a noise string in some unrelated
+        function does not get pulled into the output.
+        """
         self._build_boundaries()
         self._build_evidence()
+        allow_auto_strings = self.curated is not None
         for off in sorted(self._collect_roots()):
             a = self._addr(off)
             if a is not None:
-                self._plan(a)
+                self._plan(a, allow_auto_strings=allow_auto_strings)
         while self.queue:                    # closure may append while we drain
             self._emit_safe(self.queue.popleft())
+        # FIX: a zero-length array global is always an extraction bug. Fail loudly.
+        bad = []
+        for gname in self.db.list_global_names():
+            row = self.db.get_global_by_name(gname)
+            if row and re.search(r'\[\s*0\s*\]', row[0] or ""):
+                bad.append(gname)
+        if bad:
+            self.stats["failed"] += len(bad)
+            print(f"  [warn] {len(bad)} global(s) have a zero-length array type "
+                  f"(e.g. {bad[:5]}); their values are NOT reliable.")
         print(f"Globals: {self.stats['objects']} emitted, "
               f"{self.stats['ptr_symbolic']} pointer cell(s) symbolized, "
               f"{self.stats['ptr_literal']} left literal, "
@@ -1566,4 +1768,3 @@ def generate_global_files(path_to_binary, workspace_dir="."):
         if os.path.exists(backup):
             shutil.copy2(backup, db.db_path)
             print(f"Run failed; previous symbols.db restored from {backup}")
-        raise

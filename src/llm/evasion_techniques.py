@@ -2,6 +2,7 @@ import os
 import glob
 import json
 import math
+import hashlib
 from base_agent import BaseLLMAgent
 from prompts import (
     JUNK_CODE_PROMPT,
@@ -147,10 +148,13 @@ TECHNIQUE_PARAM_SPACES = {
 
 
 def validate_technique_parameters(technique, params):
-    """Validate a single technique configuration before prompt generation."""
+    """
+    Validate a single technique configuration before prompt generation,
+    ensuring strict parameter completeness and eliminating silent default fallbacks.
+    """
     parameter_space = TECHNIQUE_PARAM_SPACES.get(technique)
     if parameter_space is None:
-        raise ValueError(f"Unknown evasion technique: {technique}")
+        raise ValueError(f"Unknown diversification technique: {technique}")
     if isinstance(params, list):
         if not params:
             raise ValueError(f"At least one configuration is required for {technique}")
@@ -158,28 +162,37 @@ def validate_technique_parameters(technique, params):
     if not isinstance(params, dict):
         raise ValueError(f"Parameters for {technique} must be an object or a list of objects")
 
-    allowed_values = {}
-    for combination in parameter_space:
-        for key, value in combination.items():
-            allowed_values.setdefault(key, set()).add(value)
+    # Ensure parameter completeness: all keys required by this technique must be provided
+    expected_keys = set(parameter_space[0].keys())
+    provided_keys = set(params.keys())
 
-    for key, value in params.items():
-        if key not in allowed_values:
-            raise ValueError(f"Unknown parameter '{key}' for {technique}")
-        if value not in allowed_values[key]:
-            choices = ", ".join(sorted(allowed_values[key]))
-            raise ValueError(
-                f"Invalid {key} '{value}' for {technique}; choose from: {choices}"
-            )
+    if not expected_keys.issubset(provided_keys):
+        missing = expected_keys - provided_keys
+        raise ValueError(
+            f"Incomplete parameters for '{technique}'. Missing required parameter(s): {missing}. "
+            f"Expected complete parameter keys: {expected_keys}"
+        )
+
+    # Validate that the provided combination is an exact match to a valid parameter space entry
+    param_tuple = tuple(sorted(params.items()))
+    valid_combinations = {tuple(sorted(comb.items())) for comb in parameter_space}
+
+    if param_tuple not in valid_combinations:
+        raise ValueError(
+            f"Invalid parameter combination {params} for {technique}. "
+            f"Allowed combinations: {parameter_space}"
+        )
     return params
 
 
-class DefensiveEvasion(BaseLLMAgent):
+class DiversificationTechniques(BaseLLMAgent):
     def __init__(self, model_name=None, base_url=None, arch="x86", workspace_dir="."):
         self.workspace_dir = workspace_dir
         self.arch = arch
         super().__init__(model_name, base_url)
-        print(f"DefensiveEvasion initialized with {self.model_name} at {self.base_url} for architecture: {self.arch}")
+        # Audit log to record configuration provenance, prompt hashes, and response hashes for evaluation
+        self.audit_log = []
+        print(f"DiversificationTechniques initialized with {self.model_name} at {self.base_url} for architecture: {self.arch}")
 
     @staticmethod
     def get_language_from_filename(filename):
@@ -191,14 +204,18 @@ class DefensiveEvasion(BaseLLMAgent):
         else:
             return 'c'
 
-    def call_llm(self, prompt, original_code, base_name="unknown", tech_name="unknown", language='c'):
-        """Send prompt to LLM and extract raw C/C++ code utilizing the base agent."""
+    def call_llm(self, prompt, original_code, base_name="unknown", tech_name="unknown", language='c', params=None):
+        """Send prompt to LLM, record audit metrics (hashes), and extract raw C/C++ code."""
         print(f"Sending request to LLM for {tech_name} ({language})...")
-        return self.process_llm_task(
+        
+        # Compute hashes for experimental provenance tracking
+        prompt_hash = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
+        
+        raw_response = self.process_llm_task(
             prompt=prompt,
             original_code=original_code,
             workspace_dir=self.workspace_dir,
-            log_prefix=f"evasion_{tech_name}",
+            log_prefix=f"diversification_{tech_name}",
             base_name=base_name,
             options={
                 'temperature': 0.0,
@@ -209,13 +226,26 @@ class DefensiveEvasion(BaseLLMAgent):
                 'seed': 42
             }
         )
+        
+        response_hash = hashlib.sha256(raw_response.encode('utf-8')).hexdigest()
+        
+        # Log experimental metadata
+        self.audit_log.append({
+            "function": base_name,
+            "technique": tech_name,
+            "params": params,
+            "prompt_hash": prompt_hash,
+            "response_hash": response_hash
+        })
+        
+        return raw_response
 
     # ------------------------------------------------------------
     # apply_junk_code_insertion
     # ------------------------------------------------------------
     def apply_junk_code_insertion(self, c_code, base_name="unknown", language='c', params=None):
-        params = params or {}
-        density = params.get("density", "medium")
+        params = validate_technique_parameters("junk_code_insertion", params or {"density": "medium"})
+        density = params["density"]
         cfg = JUNK_DENSITY_PARAMS[density]
 
         lang_word = "C++" if language == "cpp" else "C"
@@ -233,15 +263,15 @@ class DefensiveEvasion(BaseLLMAgent):
                   .replace("___ALLOWED_PATTERNS___", cfg["allowed_patterns"]))
 
         tech_name = f"junk_code_{density}"
-        return self.call_llm(prompt, c_code, base_name, tech_name, language=language)
+        return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # apply_stack_string_xor_obfuscation
     # ------------------------------------------------------------
     def apply_stack_string_xor_obfuscation(self, c_code, base_name="unknown", language='c', params=None):
-        params = params or {}
-        coverage = params.get("coverage", "sensitive_only")
-        key_scheme = params.get("key_scheme", "single_byte")
+        params = validate_technique_parameters("stack_string_xor_obfuscation", params or {"coverage": "sensitive_only", "key_scheme": "single_byte"})
+        coverage = params["coverage"]
+        key_scheme = params["key_scheme"]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
@@ -256,14 +286,14 @@ class DefensiveEvasion(BaseLLMAgent):
                   .replace("___KEY_SCHEME_RULE___", STACK_STRING_KEY_SCHEME_PARAMS[key_scheme]))
 
         tech_name = f"stack_string_{coverage}_{key_scheme}"
-        return self.call_llm(prompt, c_code, base_name, tech_name, language=language)
+        return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # apply_aggressive_variable_aliasing
     # ------------------------------------------------------------
     def apply_aggressive_variable_aliasing(self, c_code, base_name="unknown", language='c', params=None):
-        params = params or {}
-        scope = params.get("scope", "all_scalars")
+        params = validate_technique_parameters("aggressive_variable_aliasing", params or {"scope": "all_scalars"})
+        scope = params["scope"]
         cfg = VARIABLE_ALIASING_SCOPE_PARAMS[scope]
 
         lang_word = "C++" if language == "cpp" else "C"
@@ -279,14 +309,14 @@ class DefensiveEvasion(BaseLLMAgent):
                   .replace("___LOOP_COUNTER_RULE___", cfg["loop_counter_rule"]))
 
         tech_name = f"variable_aliasing_{scope}"
-        return self.call_llm(prompt, c_code, base_name, tech_name, language=language)
+        return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # apply_control_flow_obfuscation
     # ------------------------------------------------------------
     def apply_control_flow_obfuscation(self, c_code, base_name="unknown", language='c', params=None):
-        params = params or {}
-        dispatch = params.get("dispatch", "goto_flattening")
+        params = validate_technique_parameters("control_flow_obfuscation", params or {"dispatch": "goto_flattening"})
+        dispatch = params["dispatch"]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
@@ -300,14 +330,14 @@ class DefensiveEvasion(BaseLLMAgent):
         prompt = prompt.replace("___DISPATCH_INSTRUCTION___", CF_DISPATCH_PARAMS[dispatch])
 
         tech_name = f"control_flow_{dispatch}"
-        return self.call_llm(prompt, c_code, base_name, tech_name, language=language)
+        return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # apply_local_context_struct_packaging
     # ------------------------------------------------------------
     def apply_local_context_struct_packaging(self, c_code, base_name="unknown", language='c', params=None):
-        params = params or {}
-        grouping = params.get("grouping", "by_declaration_order")
+        params = validate_technique_parameters("local_context_struct_packaging", params or {"grouping": "by_declaration_order"})
+        grouping = params["grouping"]
         cfg = STRUCT_PACKING_GROUPING_PARAMS[grouping]
 
         lang_word = "C++" if language == "cpp" else "C"
@@ -323,34 +353,7 @@ class DefensiveEvasion(BaseLLMAgent):
                   .replace("___GROUPING_RULE___", cfg["grouping_rule"]))
 
         tech_name = f"struct_packing_{grouping}"
-        return self.call_llm(prompt, c_code, base_name, tech_name, language=language)
-
-    # ------------------------------------------------------------
-    # apply_all_techniques
-    # ------------------------------------------------------------
-    def apply_all_techniques(self, c_code, techniques=None, base_name="unknown", language='c', param_map=None):
-        """
-        Apply a list of techniques in order. param_map optionally supplies
-        per-technique params, e.g. {"junk_code_insertion": {"density": "dense"}}.
-        """
-        if techniques is None:
-            techniques = [
-                'junk_code_insertion',
-                'stack_string_xor_obfuscation',
-                'aggressive_variable_aliasing',
-                'control_flow_obfuscation',
-                'local_context_struct_packaging'
-            ]
-        param_map = param_map or {}
-        code = c_code
-        for tech in techniques:
-            method = getattr(self, f"apply_{tech}", None)
-            if method:
-                print(f"Applying {tech} ({language})...")
-                code = method(code, base_name=base_name, language=language, params=param_map.get(tech))
-            else:
-                print(f"Unknown technique: {tech}")
-        return code
+        return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # process_directory_with_scoring
@@ -359,7 +362,7 @@ class DefensiveEvasion(BaseLLMAgent):
                                         techniques=None, param_map=None):
         """
         Scores functions, filters external APIs, and automatically generates variants
-        per technique configuration using the top-scored function subset (no subset variants).
+        per technique configuration using the top-scored function subset. Saves audit trail.
         """
         if techniques is None:
             techniques = [
@@ -411,25 +414,18 @@ class DefensiveEvasion(BaseLLMAgent):
         if total_functions < 10:
             percentage = 1.00
         elif 10 <= total_functions <= 20:
-            percentage = 0.80
+            percentage = 1
         elif 21 <= total_functions <= 40:
-            percentage = 0.50
+            percentage = 1
         elif 41 <= total_functions <= 70:
-            percentage = 0.30
+            percentage = 1
         else:
-            percentage = 0.15
+            percentage = 1
 
         target_count = math.ceil(total_functions * percentage)
-        print("\n--- Selection Criteria ---")
-        print(f"Total Internal Functions: {total_functions}")
-        print(f"Target Modification Rate: {percentage * 100}%")
-        print(f"Target Function Count: {target_count}")
-        print("--------------------------\n")
-
         scored_functions.sort(key=lambda x: x['score'], reverse=True)
         binary_name = os.path.splitext(exe_name)[0]
 
-        # Use a single deterministic subset of top-scored functions
         worthy_function_names = {f['name'] for f in scored_functions[:target_count]}
 
         for tech in techniques:
@@ -438,8 +434,8 @@ class DefensiveEvasion(BaseLLMAgent):
                 param_combinations = [param_combinations]
 
             for params in param_combinations:
-                if tech in TECHNIQUE_PARAM_SPACES:
-                    validate_technique_parameters(tech, params)
+                # Validates completeness and correctness of parameters
+                validate_technique_parameters(tech, params)
                 param_str = "_".join([f"{k}_{v}" for k, v in params.items()])
                 variant_tag = f"_{param_str}" if param_str else ""
                 
@@ -469,8 +465,19 @@ class DefensiveEvasion(BaseLLMAgent):
                         else:
                             print(f"Unknown technique method for {tech}, passing unchanged.")
                             modified_code = code
+                        
+                        # Compute final output hash and record in audit trail
+                        output_hash = hashlib.sha256(modified_code.encode('utf-8')).hexdigest()
+                        self.audit_log[-1]["output_hash"] = output_hash
+
                         with open(dest_path, 'w', encoding='utf-8') as f:
                             f.write(modified_code)
                     else:
                         with open(dest_path, 'w', encoding='utf-8') as f:
                             f.write(code)
+
+        # Save audit log to disk for paper evaluation & provenance tracking
+        audit_path = os.path.join(workspace_dir, f"{binary_name}_audit_log.json")
+        with open(audit_path, "w", encoding="utf-8") as f:
+            json.dump(self.audit_log, f, indent=4)
+        print(f"\n[+] Experimental audit log saved to: {audit_path}")
