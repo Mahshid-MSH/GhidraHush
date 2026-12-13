@@ -12,7 +12,7 @@ class BaseLLMAgent:
     """
     Core LLM Orchestration Wrapper.
     """
-    DEFAULT_MAX_TOKENS = 32000  
+    DEFAULT_MAX_TOKENS = 128000  
     BASE_AGENT_VERSION = "v4-fixed-options"
 
     def __init__(

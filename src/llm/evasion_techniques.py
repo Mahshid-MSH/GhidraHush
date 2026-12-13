@@ -3,74 +3,144 @@ import glob
 import json
 import math
 import hashlib
-import random
 from base_agent import BaseLLMAgent
 from prompts import (
-    JUNK_CODE_PROMPT_MINIMAL_VOLATILE_SINK,
-    JUNK_CODE_PROMPT_GUARDED_VOLATILE_MIX,
-    STACK_STRING_PROMPT_SINGLE_KEY,
-    STACK_STRING_PROMPT_ROTATING_KEYS,
-    VARIABLE_ALIASING_PROMPT_POINTER_IDENTITY,
-    VARIABLE_ALIASING_PROMPT_OPAQUE_OFFSET,
-    CONTROL_FLOW_PROMPT_STATE_DISPATCH_FLATTENING,
-    CONTROL_FLOW_PROMPT_OPAQUE_PREDICATE_BRANCH,
-    LOCAL_CONTEXT_STRUCT_PROMPT_SINGLE_AGGREGATE_STRUCT,
-    LOCAL_CONTEXT_STRUCT_PROMPT_TYPE_PARTITIONED_STRUCTS,
+    JUNK_CODE_PROMPT,
+    STACK_STRING_PROMPT,
+    VARIABLE_ALIASING_PROMPT,
+    CONTROL_FLOW_PROMPT,
+    LOCAL_CONTEXT_STRUCT_PROMPT
 )
 
 
 # ------------------------------------------------------------
-# Parameter tables mapped to the new configuration-specific prompts.
+# Parameter tables: one entry per technique, each value maps to the
+# token text that gets substituted into the prompt via .replace().
 # ------------------------------------------------------------
 
 JUNK_DENSITY_PARAMS = {
-    "minimal_volatile_sink": {
-        "prompt": JUNK_CODE_PROMPT_MINIMAL_VOLATILE_SINK,
+    "sparse": {
+        "branch_count": "2",
+        "min_lines": "8",
+        "allowed_patterns": "Pattern A (Math Invariant) only",
     },
-    "guarded_volatile_mix": {
-        "prompt": JUNK_CODE_PROMPT_GUARDED_VOLATILE_MIX,
+    "medium": {
+        "branch_count": "2",
+        "min_lines": "10",
+        "allowed_patterns": "Pattern A (Math Invariant) and Pattern B (System Query)",
+    },
+    "dense": {
+        "branch_count": "3",
+        "min_lines": "15",
+        "allowed_patterns": "Pattern A (Math Invariant), Pattern B (System Query), and Pattern C (Combination)",
     },
 }
 
 STACK_STRING_COVERAGE_PARAMS = {
-    "single_key": {
-        "prompt": STACK_STRING_PROMPT_SINGLE_KEY,
-    },
-    "rotating_keys": {
-        "prompt": STACK_STRING_PROMPT_ROTATING_KEYS,
-    },
+    "api_names_only": (
+        "Target ONLY DLL names and Win32 API/function name strings passed to "
+        "Get/Load-style calls. Leave file paths, registry keys, and network "
+        "endpoints alone."
+    ),
+    "sensitive_only": (
+        "Target prominent or sensitive string literals (DLL names, API names, "
+        "file paths, registry keys, network endpoints). Leave minor formatting "
+        "strings (`\"%s\"`, `\"\\n\"`) alone."
+    ),
+    "all": (
+        "Target EVERY string literal of length 3 characters or more, including "
+        "minor formatting strings, excluding single-character literals."
+    ),
+}
+
+STACK_STRING_KEY_SCHEME_PARAMS = {
+    "single_byte": (
+        "Assign a DIFFERENT, unique 1-byte XOR key (e.g., `0x3E`, `0x7A`, `0x1F`) "
+        "to each target string literal across the function."
+    ),
+    "rotating": (
+        "Assign each target string a short multi-byte rotating key (3-4 bytes, "
+        "e.g., `{0x3E,0x7A,0x1F}`), XOR-ing each character with "
+        "`key[i % key_len]` instead of a single byte."
+    ),
 }
 
 VARIABLE_ALIASING_SCOPE_PARAMS = {
-    "pointer_identity": {
-        "prompt": VARIABLE_ALIASING_PROMPT_POINTER_IDENTITY,
+    "all_scalars": {
+        "scalar_rule": (
+            "Target EVERY eligible local scalar variable in the function "
+            "(e.g., `int`, `DWORD`, `HANDLE`, `size_t`, `char`, `LPVOID`, `HMODULE`)."
+        ),
+        "loop_counter_rule": "Target loop counters (e.g., the `i` in `for (int i = 0; ...)`).",
     },
-    "opaque_offset": {
-        "prompt": VARIABLE_ALIASING_PROMPT_OPAQUE_OFFSET,
+    "loop_counters_only": {
+        "scalar_rule": "Do NOT target general local scalar variables; leave them untouched.",
+        "loop_counter_rule": (
+            "Target ONLY loop counters (e.g., the `i` in `for (int i = 0; ...)`) "
+            "and no other variables."
+        ),
+    },
+    "pointers_only": {
+        "scalar_rule": (
+            "Target ONLY local variables that are already pointer types "
+            "(e.g., `char*`, `HANDLE`, `LPVOID`, `HMODULE`). Leave plain scalars "
+            "(`int`, `DWORD`, `size_t`) untouched."
+        ),
+        "loop_counter_rule": "Do NOT target loop counters unless they are pointer-typed.",
     },
 }
 
 CF_DISPATCH_PARAMS = {
-    "state_dispatch_flattening": {
-        "prompt": CONTROL_FLOW_PROMPT_STATE_DISPATCH_FLATTENING,
-    },
-    "opaque_predicate_branch": {
-        "prompt": CONTROL_FLOW_PROMPT_OPAQUE_PREDICATE_BRANCH,
-    },
+    "goto_flattening": (
+        "Control Flow Flattening using a volatile state variable and a "
+        "goto-based dispatcher (NO switch statements). Follow the STRUCTURAL "
+        "PATTERN below exactly."
+    ),
+    "opaque_jump": (
+        "Opaque conditional jump using MSVC __asm blocks and volatile condition "
+        "checks (x86 only) or memory-read/intrinsic-based opaque branches (x64). "
+        "Do NOT flatten control flow into a state machine for this variant."
+    ),
 }
 
 STRUCT_PACKING_GROUPING_PARAMS = {
-    "single_aggregate_struct": {
-        "prompt": LOCAL_CONTEXT_STRUCT_PROMPT_SINGLE_AGGREGATE_STRUCT,
+    "by_declaration_order": {
+        "selection_rule": (
+            "Target EVERY locally declared variable (e.g., scalars, pointers, "
+            "arrays, handles), in the same order they were originally declared."
+        ),
+        "grouping_rule": (
+            "Move all targeted variable declarations into the `struct _LocalCtx` "
+            "definition, preserving original declaration order."
+        ),
     },
-    "type_partitioned_structs": {
-        "prompt": LOCAL_CONTEXT_STRUCT_PROMPT_TYPE_PARTITIONED_STRUCTS,
+    "by_type": {
+        "selection_rule": "Target EVERY locally declared variable (e.g., scalars, pointers, arrays, handles).",
+        "grouping_rule": (
+            "Move all targeted variable declarations into the `struct _LocalCtx` "
+            "definition, GROUPED BY TYPE (all HANDLE-type fields together, then "
+            "all integer-type fields, then all pointer-type fields, etc.), "
+            "regardless of original declaration order."
+        ),
+    },
+    "by_access_frequency": {
+        "selection_rule": "Target EVERY locally declared variable (e.g., scalars, pointers, arrays, handles).",
+        "grouping_rule": (
+            "Move all targeted variable declarations into the `struct _LocalCtx` "
+            "definition, ordering fields by how frequently each variable is "
+            "read/written in the function body (most-accessed variable declared "
+            "first in the struct)."
+        ),
     },
 }
 
 TECHNIQUE_PARAM_SPACES = {
     "junk_code_insertion": [{"density": d} for d in JUNK_DENSITY_PARAMS.keys()],
-    "stack_string_xor_obfuscation": [{"coverage": c} for c in STACK_STRING_COVERAGE_PARAMS.keys()],
+    "stack_string_xor_obfuscation": [
+        {"coverage": c, "key_scheme": k}
+        for c in STACK_STRING_COVERAGE_PARAMS.keys()
+        for k in STACK_STRING_KEY_SCHEME_PARAMS.keys()
+    ],
     "aggressive_variable_aliasing": [{"scope": s} for s in VARIABLE_ALIASING_SCOPE_PARAMS.keys()],
     "control_flow_obfuscation": [{"dispatch": d} for d in CF_DISPATCH_PARAMS.keys()],
     "local_context_struct_packaging": [{"grouping": g} for g in STRUCT_PACKING_GROUPING_PARAMS.keys()],
@@ -174,19 +244,23 @@ class DiversificationTechniques(BaseLLMAgent):
     # apply_junk_code_insertion
     # ------------------------------------------------------------
     def apply_junk_code_insertion(self, c_code, base_name="unknown", language='c', params=None):
-        params = validate_technique_parameters("junk_code_insertion", params or {"density": "minimal_volatile_sink"})
+        params = validate_technique_parameters("junk_code_insertion", params or {"density": "medium"})
         density = params["density"]
         cfg = JUNK_DENSITY_PARAMS[density]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
 
-        prompt_template = cfg["prompt"]
-        prompt = (prompt_template
-                  .replace("___LANG_WORD___", lang_word)
-                  .replace("___CODE_FENCE___", code_fence)
-                  .replace("___INPUT_CODE___", c_code)
-                  .replace("___JUNK_SEED___", str(random.randint(0, 9999))))
+        prompt = JUNK_CODE_PROMPT.format(
+            lang_word=lang_word,
+            arch=self.arch,
+            code_fence=code_fence,
+            c_code=c_code
+        )
+        prompt = (prompt
+                  .replace("___BRANCH_COUNT___", cfg["branch_count"])
+                  .replace("___MIN_LINES___", cfg["min_lines"])
+                  .replace("___ALLOWED_PATTERNS___", cfg["allowed_patterns"]))
 
         tech_name = f"junk_code_{density}"
         return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
@@ -195,38 +269,44 @@ class DiversificationTechniques(BaseLLMAgent):
     # apply_stack_string_xor_obfuscation
     # ------------------------------------------------------------
     def apply_stack_string_xor_obfuscation(self, c_code, base_name="unknown", language='c', params=None):
-        params = validate_technique_parameters("stack_string_xor_obfuscation", params or {"coverage": "single_key"})
+        params = validate_technique_parameters("stack_string_xor_obfuscation", params or {"coverage": "sensitive_only", "key_scheme": "single_byte"})
         coverage = params["coverage"]
-        cfg = STACK_STRING_COVERAGE_PARAMS[coverage]
+        key_scheme = params["key_scheme"]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
 
-        prompt_template = cfg["prompt"]
-        prompt = (prompt_template
-                  .replace("___LANG_WORD___", lang_word)
-                  .replace("___CODE_FENCE___", code_fence)
-                  .replace("___INPUT_CODE___", c_code))
+        prompt = STACK_STRING_PROMPT.format(
+            lang_word=lang_word,
+            code_fence=code_fence,
+            c_code=c_code
+        )
+        prompt = (prompt
+                  .replace("___SELECTION_RULE___", STACK_STRING_COVERAGE_PARAMS[coverage])
+                  .replace("___KEY_SCHEME_RULE___", STACK_STRING_KEY_SCHEME_PARAMS[key_scheme]))
 
-        tech_name = f"stack_string_{coverage}"
+        tech_name = f"stack_string_{coverage}_{key_scheme}"
         return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
 
     # ------------------------------------------------------------
     # apply_aggressive_variable_aliasing
     # ------------------------------------------------------------
     def apply_aggressive_variable_aliasing(self, c_code, base_name="unknown", language='c', params=None):
-        params = validate_technique_parameters("aggressive_variable_aliasing", params or {"scope": "pointer_identity"})
+        params = validate_technique_parameters("aggressive_variable_aliasing", params or {"scope": "all_scalars"})
         scope = params["scope"]
         cfg = VARIABLE_ALIASING_SCOPE_PARAMS[scope]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
 
-        prompt_template = cfg["prompt"]
-        prompt = (prompt_template
-                  .replace("___LANG_WORD___", lang_word)
-                  .replace("___CODE_FENCE___", code_fence)
-                  .replace("___INPUT_CODE___", c_code))
+        prompt = VARIABLE_ALIASING_PROMPT.format(
+            lang_word=lang_word,
+            code_fence=code_fence,
+            c_code=c_code
+        )
+        prompt = (prompt
+                  .replace("___SCALAR_RULE___", cfg["scalar_rule"])
+                  .replace("___LOOP_COUNTER_RULE___", cfg["loop_counter_rule"]))
 
         tech_name = f"variable_aliasing_{scope}"
         return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
@@ -235,19 +315,19 @@ class DiversificationTechniques(BaseLLMAgent):
     # apply_control_flow_obfuscation
     # ------------------------------------------------------------
     def apply_control_flow_obfuscation(self, c_code, base_name="unknown", language='c', params=None):
-        params = validate_technique_parameters("control_flow_obfuscation", params or {"dispatch": "state_dispatch_flattening"})
+        params = validate_technique_parameters("control_flow_obfuscation", params or {"dispatch": "goto_flattening"})
         dispatch = params["dispatch"]
-        cfg = CF_DISPATCH_PARAMS[dispatch]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
 
-        prompt_template = cfg["prompt"]
-        prompt = (prompt_template
-                  .replace("___LANG_WORD___", lang_word)
-                  .replace("___CODE_FENCE___", code_fence)
-                  .replace("___INPUT_CODE___", c_code)
-                  .replace("___CF_SEED___", str(random.randint(0, 9999))))
+        prompt = CONTROL_FLOW_PROMPT.format(
+            lang_word=lang_word,
+            arch=self.arch,
+            code_fence=code_fence,
+            c_code=c_code
+        )
+        prompt = prompt.replace("___DISPATCH_INSTRUCTION___", CF_DISPATCH_PARAMS[dispatch])
 
         tech_name = f"control_flow_{dispatch}"
         return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
@@ -256,18 +336,21 @@ class DiversificationTechniques(BaseLLMAgent):
     # apply_local_context_struct_packaging
     # ------------------------------------------------------------
     def apply_local_context_struct_packaging(self, c_code, base_name="unknown", language='c', params=None):
-        params = validate_technique_parameters("local_context_struct_packaging", params or {"grouping": "single_aggregate_struct"})
+        params = validate_technique_parameters("local_context_struct_packaging", params or {"grouping": "by_declaration_order"})
         grouping = params["grouping"]
         cfg = STRUCT_PACKING_GROUPING_PARAMS[grouping]
 
         lang_word = "C++" if language == "cpp" else "C"
         code_fence = "cpp" if language == "cpp" else "c"
 
-        prompt_template = cfg["prompt"]
-        prompt = (prompt_template
-                  .replace("___LANG_WORD___", lang_word)
-                  .replace("___CODE_FENCE___", code_fence)
-                  .replace("___INPUT_CODE___", c_code))
+        prompt = LOCAL_CONTEXT_STRUCT_PROMPT.format(
+            lang_word=lang_word,
+            code_fence=code_fence,
+            c_code=c_code
+        )
+        prompt = (prompt
+                  .replace("___SELECTION_RULE___", cfg["selection_rule"])
+                  .replace("___GROUPING_RULE___", cfg["grouping_rule"]))
 
         tech_name = f"struct_packing_{grouping}"
         return self.call_llm(prompt, c_code, base_name, tech_name, language=language, params=params)
@@ -331,13 +414,13 @@ class DiversificationTechniques(BaseLLMAgent):
         if total_functions < 10:
             percentage = 1.00
         elif 10 <= total_functions <= 20:
-            percentage = 0.80
+            percentage = 1
         elif 21 <= total_functions <= 40:
-            percentage = 0.50
+            percentage = 1
         elif 41 <= total_functions <= 70:
-            percentage = 0.30
+            percentage = 1
         else:
-            percentage = 0.15
+            percentage = 1
 
         target_count = math.ceil(total_functions * percentage)
         scored_functions.sort(key=lambda x: x['score'], reverse=True)

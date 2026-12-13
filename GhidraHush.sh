@@ -162,7 +162,7 @@ show_menu() {
     desc[2]="Extract global variables & data (Ghidra)"
     desc[3]="Beautify & refactor extracted C code (LLM)"
     desc[4]="Resolve & add missing global declarations"
-    desc[5]="Apply defensive evasion techniques"
+    desc[5]="Apply diversification techniques"
     desc[6]="Evaluate fixed/generated binaries (CAPE / VT)"
 
     for stage in {1..6}; do
@@ -236,45 +236,43 @@ while true; do
     if [[ "$choice" =~ ^[1-6]$ ]]; then
         echo -e "${GREEN}Starting pipeline from stage $choice inside Docker...${RESET}"
         
-        # --- Handle Dynamic Evasion Selection for Stage 5 ---
-        EVASION_ENV=""
-        EVASION_PARAMS="{}"
+        # --- Handle Dynamic Diversification Selection for Stage 5 ---
+        DIVERSIFICATION_ENV=""
+        DIVERSIFICATION_PARAMS="{}"
         if [[ "$choice" == "5" ]]; then
-            echo -e "\n${YELLOW}${BOLD}Available Evasion Techniques:${RESET}"
-            echo -e "  1. Junk Code Insertion (Opaque Predicates)"
-            echo -e "  2. Stack-String XOR Obfuscation (Volatile Arrays)"
-            echo -e "  3. Variable Aliasing (Pointer-Indirection)"
-            echo -e "  4. Control Flow Flattening (State Machines)"
-            echo -e "  5. Local Context Struct Packaging"
+            echo -e "\n${YELLOW}${BOLD}Available Diversification Techniques:${RESET}"
+            echo -e "  1. Junk Code Insertion (Sparse / Medium / Dense)"
+            echo -e "  2. Stack-String XOR Obfuscation (Coverage / Key Scheme)"
+            echo -e "  3. Variable Aliasing (All Scalars / Loop Counters / Pointers)"
+            echo -e "  4. Control Flow Restructuring (Goto Flattening / Opaque Jump)"
+            echo -e "  5. Local Context Struct Packaging (Declaration / Type / Access Frequency)"
             echo -e "${CYAN}Enter the numbers of the techniques to apply, separated by commas (e.g., 1,2,4): ${RESET}\c"
             read -r tech_choices
             
             TECH_NAMES=()
             for opt in $(echo "$tech_choices" | tr "," "\n" | tr -d ' '); do
                 case $opt in
-         1) TECH_NAMES+=("junk_code_insertion") ;;
-         2) TECH_NAMES+=("stack_string_xor_obfuscation") ;;
-         3) TECH_NAMES+=("aggressive_variable_aliasing") ;;
-         4) TECH_NAMES+=("control_flow_obfuscation") ;;
-         5) TECH_NAMES+=("local_context_struct_packaging") ;;
-         *) echo -e "${RED}Warning: Ignored invalid option '$opt'${RESET}" ;;
-	     esac
+                    1) TECH_NAMES+=("junk_code_insertion") ;;
+                    2) TECH_NAMES+=("stack_string_xor_obfuscation") ;;
+                    3) TECH_NAMES+=("aggressive_variable_aliasing") ;;
+                    4) TECH_NAMES+=("control_flow_obfuscation") ;;
+                    5) TECH_NAMES+=("local_context_struct_packaging") ;;
+                    *) echo -e "${RED}Warning: Ignored invalid option '$opt'${RESET}" ;;
+                esac
             done
             
-            # Join selected techniques for the app and collect one configuration
-            # for each technique selected.
-            EVASION_ENV=$(IFS=, ; echo "${TECH_NAMES[*]}")
+            DIVERSIFICATION_ENV=$(IFS=, ; echo "${TECH_NAMES[*]}")
             
-            if [[ -z "$EVASION_ENV" ]]; then
+            if [[ -z "$DIVERSIFICATION_ENV" ]]; then
                 echo -e "${RED}No valid techniques selected. Aborting Stage 5.${RESET}"
                 continue
             fi
 
-            EVASION_PARAMS_JSON=""
+            DIVERSIFICATION_PARAMS_JSON=""
             for tech in "${TECH_NAMES[@]}"; do
                 case "$tech" in
                     junk_code_insertion)
-                        prompt_menu_choices "${CYAN}Junk-code density (choose one or more):\n  1. Sparse\n  2. Medium\n  3. Dense${RESET}" "1|2|3"
+                        prompt_menu_choices "${CYAN}Junk-code strategy (choose one or more):\n  1. Sparse\n  2. Medium\n  3. Dense${RESET}" "1|2|3"
                         config='['
                         for density_choice in "${REPLY_CHOICES[@]}"; do
                             case "$density_choice" in
@@ -288,21 +286,21 @@ while true; do
                         config+=']'
                         ;;
                     stack_string_xor_obfuscation)
-                        prompt_menu_choices "${CYAN}String coverage (choose one or more):\n  1. API/DLL names only\n  2. Sensitive strings\n  3. All strings${RESET}" "1|2|3"
+                        prompt_menu_choices "${CYAN}Stack-string coverage (choose one or more):\n  1. API names only\n  2. Sensitive strings\n  3. All strings${RESET}" "1|2|3"
                         coverage_choices=("${REPLY_CHOICES[@]}")
-                        prompt_menu_choices "${CYAN}XOR key scheme (choose one or more):\n  1. Single-byte key\n  2. Rotating multi-byte key${RESET}" "1|2"
-                        key_choices=("${REPLY_CHOICES[@]}")
+                        prompt_menu_choices "${CYAN}Stack-string key scheme (choose one or more):\n  1. Single byte\n  2. Rotating${RESET}" "1|2"
+                        key_scheme_choices=("${REPLY_CHOICES[@]}")
                         config='['
                         for coverage_choice in "${coverage_choices[@]}"; do
                             case "$coverage_choice" in
-                                1) coverage="api_names_only" ;;
-                                2) coverage="sensitive_only" ;;
-                                3) coverage="all" ;;
+                                1) coverage="api_names_only" ;; 
+                                2) coverage="sensitive_only" ;; 
+                                3) coverage="all" ;; 
                             esac
-                            for key_choice in "${key_choices[@]}"; do
+                            for key_choice in "${key_scheme_choices[@]}"; do
                                 case "$key_choice" in
-                                    1) key_scheme="single_byte" ;;
-                                    2) key_scheme="rotating" ;;
+                                    1) key_scheme="single_byte" ;; 
+                                    2) key_scheme="rotating" ;; 
                                 esac
                                 [[ "$config" == '[' ]] || config+=','
                                 config+="{\"coverage\":\"$coverage\",\"key_scheme\":\"$key_scheme\"}"
@@ -311,7 +309,7 @@ while true; do
                         config+=']'
                         ;;
                     aggressive_variable_aliasing)
-                        prompt_menu_choices "${CYAN}Variable-aliasing scope (choose one or more):\n  1. All eligible scalars\n  2. Loop counters only\n  3. Pointers only${RESET}" "1|2|3"
+                        prompt_menu_choices "${CYAN}Variable-aliasing scope (choose one or more):\n  1. All Scalars\n  2. Loop Counters Only\n  3. Pointers Only${RESET}" "1|2|3"
                         config='['
                         for scope_choice in "${REPLY_CHOICES[@]}"; do
                             case "$scope_choice" in
@@ -325,7 +323,7 @@ while true; do
                         config+=']'
                         ;;
                     control_flow_obfuscation)
-                        prompt_menu_choices "${CYAN}Control-flow strategy (choose one or more):\n  1. Goto-based flattening\n  2. Opaque jump${RESET}" "1|2"
+                        prompt_menu_choices "${CYAN}Control-flow strategy (choose one or more):\n  1. Goto Flattening\n  2. Opaque Jump${RESET}" "1|2"
                         config='['
                         for dispatch_choice in "${REPLY_CHOICES[@]}"; do
                             case "$dispatch_choice" in
@@ -338,7 +336,7 @@ while true; do
                         config+=']'
                         ;;
                     local_context_struct_packaging)
-                        prompt_menu_choices "${CYAN}Struct field ordering (choose one or more):\n  1. Declaration order\n  2. Group by type\n  3. Access frequency${RESET}" "1|2|3"
+                        prompt_menu_choices "${CYAN}Struct packaging grouping (choose one or more):\n  1. Declaration Order\n  2. By Type\n  3. Access Frequency${RESET}" "1|2|3"
                         config='['
                         for grouping_choice in "${REPLY_CHOICES[@]}"; do
                             case "$grouping_choice" in
@@ -352,18 +350,18 @@ while true; do
                         config+=']'
                         ;;
                 esac
-                if [[ -n "$EVASION_PARAMS_JSON" ]]; then
-                    EVASION_PARAMS_JSON+=","
+                if [[ -n "$DIVERSIFICATION_PARAMS_JSON" ]]; then
+                    DIVERSIFICATION_PARAMS_JSON+="," 
                 fi
-                EVASION_PARAMS_JSON+="\"$tech\":$config"
+                DIVERSIFICATION_PARAMS_JSON+="\"$tech\":$config"
             done
-            EVASION_PARAMS="{$EVASION_PARAMS_JSON}"
+            DIVERSIFICATION_PARAMS="{$DIVERSIFICATION_PARAMS_JSON}"
         fi
         
         # Pass selected techniques and their configuration to the app container.
         docker compose -f "$COMPOSE_FILE" run --rm \
-            -e EVASION_TECHNIQUES="$EVASION_ENV" \
-            -e EVASION_PARAMS="$EVASION_PARAMS" \
+            -e DIVERSIFICATION_TECHNIQUES="$DIVERSIFICATION_ENV" \
+            -e DIVERSIFICATION_PARAMS="$DIVERSIFICATION_PARAMS" \
             app python3 ./src/entry.py \
             --stage "$choice" \
             --workspace "$workspace_dir" \
@@ -373,6 +371,6 @@ while true; do
             echo -e "\n${RED}${BOLD}Pipeline halted due to an error. Check the logs above.${RESET}"
         fi
     else
-        echo -e "${RED}Invalid option. Please enter a number between 0 and 5.${RESET}"
+        echo -e "${RED}Invalid option. Please enter a number between 0 and 6.${RESET}"
     fi
 done

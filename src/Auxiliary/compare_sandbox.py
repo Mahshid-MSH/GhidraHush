@@ -25,7 +25,7 @@ from dotenv import load_dotenv
 NOISE_APIS = {"NtTestAlert", "LdrpCallInitRoutine", "RtlUserThreadStart"}
 HEX = re.compile(r"0x[0-9a-fA-F]+")
 
-OPTIONS = {"timeout": 60, "machine": "", "package": ""}
+OPTIONS = {"timeout": 300, "machine": "", "package": ""}
 MAX_LCS_CELLS = 25_000_000
 COMPARISON_HEADERS = (
     "Original Path", "Candidate Path", "Task Original", "Task Candidate",

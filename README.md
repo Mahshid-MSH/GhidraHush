@@ -27,7 +27,7 @@ The pipeline is intended for **authorized reverse engineering, malware analysis,
 - Resolves some dynamically loaded API function-pointer types and applies selected compiler-helper adjustments before decompilation.
 - Exports global data and recovered types to `data_globals.h` and `data_globals.c`.
 - Sends extracted source through a configured LLM for cleanup and refactoring.
-- Attempts compilation and source repair with MinGW, recording object files and per-function outcomes.
+- Compiles function translation units with MinGW, recording object files and per-function outcomes.
 - Provides an optional stage for generating research variants from selected source transformations. This stage produces **source files**, not ready-to-run binaries; generated code requires independent review and validation.
 - Can compare externally built candidate binaries with the original through a configured CAPE service and optionally query VirusTotal.
 
@@ -54,7 +54,6 @@ The provided Compose file starts only the `app` container. It does **not** start
    LLM_BASE_URL=http://host.docker.internal:11434/v1
    LLM_MODEL=your-model-name
    LLM_API_KEY=your-provider-key
-    COMPILE_MAX_RETRIES=3
     # Optional integrations:
     # CAPE_API_URL=http://host.docker.internal:8000/apiv2
     # CAPE_API_TOKEN=your-cape-token
@@ -84,7 +83,6 @@ Set values in the root `.env` file unless otherwise noted. Do not commit real AP
 | `LLM_API_KEY` | API authentication key | Depends on the endpoint. |
 | LLM response token limit | Maximum generated response tokens | The base agent currently defaults to `12000`. `LLM_MAX_TOKENS` is not currently consumed by the code. Increase only as supported by the provider/model. |
 | `LLM_PACING_SECONDS` | Optional delay between requests | Standard stage agents currently use a `0`-second delay; their constructors do not apply this environment variable. |
-| `COMPILE_MAX_RETRIES` | Repair attempts for compilation failures | `3`. |
 | `SDK_PROBE_COMPILER` | MinGW C compiler used for compilation and type probes | `i686-w64-mingw32-gcc`; the C++ compiler is derived from this name. |
 | `STAGE3_QUARANTINE` | Quarantine likely stub functions before LLM processing | `1` (enabled). |
 | `CAPE_API_URL` | CAPE API base URL | `http://host.docker.internal:8000/apiv2`. |
@@ -121,7 +119,7 @@ Replace the stage number, workspace, and executable path with the intended value
 | 1 | Analyze and decompile with Ghidra; build a reachable-function call graph. | `extracted_functions/<binary>/`, including `call_graph.json` |
 | 2 | Recover global data and type information. | `data_globals.h`, `data_globals.c`, and symbol metadata in the workspace. |
 | 3 | Clean/refactor extracted C/C++ using the configured LLM; likely stubs may be quarantined. | `processed_functions/`, updated headers, and quarantine metadata when applicable. |
-| 4 | Resolve missing declarations, preflight-compile shared globals, compile function translation units, and attempt repairs. | `compiled_successfully/`, `failed_functions/`, `output_objects/`, and `llm_responses/`. |
+| 4 | Resolve missing declarations, preflight-compile shared globals, and compile function translation units. Unresolved compiler failures are recorded without source repair. | `compiled_successfully/`, `failed_functions/`, and `output_objects/`. |
 | 5 | Optionally generate configured research source variants. | Variant source directories under `compiled_successfully/`; **not linked executables**. |
 | 6 | Compare candidate executables with the original using CAPE and, optionally, VirusTotal. | Workspace evaluation folders and the shared Excel workbook. |
 
@@ -140,7 +138,7 @@ Each run is organized under `workspace/<binary-name>/` (with a numeric suffix if
 | `processed_functions/` | LLM-processed source from Stage 3. |
 | `compiled_successfully/` | Successfully processed source and generated variants. |
 | `output_objects/` | Compiled object files; these are not a complete linked program. |
-| `failed_functions/`, `llm_responses/` | Failed source and compiler-repair response artifacts. |
+| `failed_functions/` | Source files that did not compile and their compiler diagnostics (`.err`). |
 | `quarantined/` | Functions filtered as probable stubs, plus a manifest when created. |
 | `executable_results/original/` | Copy of the original executable used for evaluation. |
 | `executable_results/diversified_binaries/` | Candidate `.exe`, `.dll`, or `.sys` files discovered by Stage 6. |
@@ -175,7 +173,7 @@ GhidraHush/
 │   ├── entry.py                  # Stage dispatch and workspace setup
 │   ├── ghidra_scripts/           # Ghidra extraction and global-data export
 │   ├── llm/                      # LLM clients, source processing, transformations
-│   ├── compiler/                 # Compilation, ordering, and repair orchestration
+│   ├── compiler/                 # Compilation and ordering
 │   ├── database/                 # Symbol/type support
 │   ├── utils/                    # AST and global/API helpers
 │   └── Auxiliary/                # Evaluation, reports, CAPE/VT, GDT helper
@@ -192,7 +190,7 @@ The `tests/` directory contains sample fixtures; the repository does not current
 - **LLM connection/authentication errors:** Verify the OpenAI-compatible URL, model identifier, API key, and container-to-host/network connectivity. A service listening only on the host loopback may not be reachable from the container via `localhost`.
 - **No extracted functions or poor pseudocode:** Results depend on the binary, symbols, Ghidra analysis, and entry-point discovery. Inspect the Ghidra project and extracted output; decompilation is inherently approximate.
 - **Missing custom types:** Confirm `.gdt` files are under the repository-level `workspace/generated_gdt/` directory; Stage 1 searches that shared location. Archives generated with a custom `--dir` must be copied there or explicitly loaded by another means.
-- **Compiler failures:** Check that the translation unit and shared `data_globals.h` are present, inspect `failed_functions/` and `llm_responses/`, and confirm the configured MinGW toolchain is available in the image.
+- **Compiler failures:** Check that the translation unit and shared `data_globals.h` are present, inspect the failed source and `.err` diagnostics in `failed_functions/`, and confirm the configured MinGW toolchain is available in the image.
 - **No candidates evaluated:** Stage 6 only scans `executable_results/diversified_binaries/`; source files and `.o` files are not candidates.
 - **No CAPE results:** Confirm CAPE is running, reachable from the app container, and configured with the correct API URL/token.
 - **Workspace confusion:** A new wrapper launch creates another workspace. Use the direct entry point with the exact existing workspace to continue.

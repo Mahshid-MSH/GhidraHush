@@ -636,7 +636,7 @@ class SymbolDB:
             else:
                 val = value_or_expr if value_or_expr is not None else "0"
                 if '[' in gtype:
-                    if not val.strip().startswith("{"):
+                    if not val.strip().startswith(("{", '"')):
                         val = f"{{{val}}}"
                     base_type, array_part = gtype.split('[', 1)
                     lines.append(f"{base_type.strip()} {name}[{array_part} "

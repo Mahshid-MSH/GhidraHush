@@ -10,7 +10,9 @@ import pyghidra
 pyghidra.start("-Xmx8g")
 
 # Ghidra APIs
+from ghidra.app.cmd.function import CreateFunctionCmd
 from ghidra.app.decompiler import DecompInterface, DecompileOptions
+from ghidra.program.model.address import AddressSet
 from ghidra.program.model.data import FileDataTypeManager
 from ghidra.util.task import TaskMonitor
 from java.io import File
@@ -27,19 +29,35 @@ from utils.getprocaddress_resolver import (
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_GDT_DIR = os.path.join(PROJECT_ROOT, "workspace", "generated_gdt")
 
-TARGET_EXCEPTIONS = ["winmain", "entry"]
+# Compared against normalize_name(), i.e. exact match after stripping leading
+# underscores and any stdcall "@N" suffix (``_WinMain@16`` -> ``winmain``).
+TARGET_EXCEPTIONS = {"winmain", "entry"}
+
+# Upper bound for scanning a data item (callback array, vtable, ...) for
+# function pointers.
+MAX_POINTER_TABLE_BYTES = 4096
 
 # User entry points, normalized without leading underscores.
 USER_ENTRY_NAMES = {"main", "wmain", "winmain", "wwinmain", "dllmain"}
 
 # True PREFIXES (compared against the lowercased raw name).
 IGNORED_PREFIXES = (
-    "unwind", "ordinal", "mingw", "_imp__", "__imp_", "??", "@", "__",
+    "unwind", "ordinal", "mingw", "_imp__", "__imp_", "??", "@",
 )
 IGNORED_PREFIXES_LOWER = tuple(p.lower() for p in IGNORED_PREFIXES)
 
 # Prefixes checked after normalization.
-IGNORED_NORMALIZED_PREFIXES = ("findpesection", "pei386")
+IGNORED_NORMALIZED_PREFIXES = (
+    "findpesection", "pei386",
+    # MSVC compiler / runtime internals that used to be caught by the blanket
+    # "__" prefix. Kept specific so user names like __xor or _memset survive.
+    "checkfordebuggerjustmycode", "scrt_", "acrt_", "vcrt_",
+    "security_init_cookie", "security_check_cookie", "report_gsfailure",
+    "rtc_check", "rtc_init", "rtc_shutdown", "rtc_terminate", "rtc_unwind",
+    "seh_prolog", "seh_epilog", "eh_prolog", "eh_epilog", "except_handler",
+    "local_unwind", "nlg_", "chkstk", "alloca_probe",
+    "guard_check_icall", "guard_dispatch_icall", "guard_xfg",
+)
 
 # Exact matches avoid excluding user functions such as ``free_list``.
 _IGNORED_EXACT_RAW = (
@@ -79,19 +97,37 @@ def normalize_name(name):
     return name.lower().lstrip("_").split("@")[0]
 
 
-IGNORED_EXACT = {normalize_name(n) for n in _IGNORED_EXACT_RAW}
+# _IGNORED_EXACT_RAW holds C-level names, so they are compared as-is (lowercased).
+IGNORED_EXACT = {n.lower() for n in _IGNORED_EXACT_RAW}
 
 
-def is_ignored_runtime(lower_name):
+def c_name(lower_name, strip_decoration):
+    """Undo x86-32 symbol decoration: the '@N' suffix and ONE leading '_'.
+
+    On 32-bit x86 the C function ``memset`` has the symbol ``_memset`` and a
+    user function named ``_memset`` has the symbol ``__memset``. Stripping all
+    underscores (as normalize_name does) makes the two indistinguishable, so
+    user code that mimics a libc name was being dropped.
+    """
+    base = lower_name.split("@")[0]
+    if strip_decoration and base.startswith("_"):
+        base = base[1:]
+    return base
+
+
+def is_ignored_runtime(lower_name, strip_decoration=False):
     """True for CRT / libc / compiler-runtime functions that should not be emitted."""
     if lower_name.startswith(IGNORED_PREFIXES_LOWER):
         return True
-    base = normalize_name(lower_name)
-    return base in IGNORED_EXACT or base.startswith(IGNORED_NORMALIZED_PREFIXES)
+    if c_name(lower_name, strip_decoration) in IGNORED_EXACT:
+        return True
+    return normalize_name(lower_name).startswith(IGNORED_NORMALIZED_PREFIXES)
 
 
 def is_user_entry(name):
-    return name.lstrip("_").lower() in USER_ENTRY_NAMES
+    # normalize_name() also strips the stdcall "@N" suffix, so ``_WinMain@16``
+    # is recognized.
+    return normalize_name(name) in USER_ENTRY_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -119,10 +155,61 @@ def resolve_thunk(function):
     return function
 
 
-def collect_children(function, function_manager, reference_manager, listing):
+def ensure_function_at(program, addr):
+    """Return the function at addr, creating it when it is safe to do so.
+
+    Creation is only attempted when the address is already disassembled code
+    that does not sit inside another function, so jump-table targets and
+    arbitrary constants are not turned into bogus functions.
+    """
+    if addr is None or not addr.isMemoryAddress():
+        return None
+    fm = program.getFunctionManager()
+    fn = fm.getFunctionAt(addr)
+    if fn is not None:
+        return fn
+    listing = program.getListing()
+    if listing.getInstructionAt(addr) is None:
+        return None
+    if fm.getFunctionContaining(addr) is not None:
+        return None
+    tx = program.startTransaction("Create function from reference")
+    try:
+        CreateFunctionCmd(addr).applyTo(program)
+    finally:
+        program.endTransaction(tx, True)
+    return fm.getFunctionAt(addr)
+
+
+def pointer_table_targets(program, data_addr):
+    """Addresses that the defined data item containing data_addr points to.
+
+    Covers callback arrays, dispatch tables and vtables that code references
+    as data: the code only references the table, while Ghidra records the
+    table -> function references on the data item itself.
+    """
+    listing = program.getListing()
+    ref_mgr = program.getReferenceManager()
+    data = listing.getDataContaining(data_addr)
+    if data is None or data.getLength() > MAX_POINTER_TABLE_BYTES:
+        return []
+    targets = []
+    sources = ref_mgr.getReferenceSourceIterator(
+        AddressSet(data.getMinAddress(), data.getMaxAddress()), True
+    )
+    while sources.hasNext():
+        src = sources.next()
+        for ref in ref_mgr.getReferencesFrom(src):
+            if ref.getReferenceType().isData():
+                targets.append(ref.getToAddress())
+    return targets
+
+
+def collect_children(program, function, function_manager, reference_manager, listing):
     """Return direct callee IDs and called or referenced child functions."""
     callee_ids = []
     children = []
+    memory = program.getMemory()
 
     for callee in function.getCalledFunctions(TaskMonitor.DUMMY):
         actual_callee = resolve_thunk(callee)
@@ -131,9 +218,21 @@ def collect_children(function, function_manager, reference_manager, listing):
 
     for inst in listing.getInstructions(function.getBody(), True):
         for ref in reference_manager.getReferencesFrom(inst.getAddress()):
-            if ref.getReferenceType().isData():
-                ref_func = function_manager.getFunctionAt(ref.getToAddress())
-                if ref_func:
+            if not ref.getReferenceType().isData():
+                continue
+            to_addr = ref.getToAddress()
+            if not to_addr.isMemoryAddress():
+                continue
+
+            candidates = [to_addr]
+            block = memory.getBlock(to_addr)
+            if block is not None and not block.isExecute():
+                # Data reference: it may be a table of function pointers.
+                candidates.extend(pointer_table_targets(program, to_addr))
+
+            for cand in candidates:
+                ref_func = ensure_function_at(program, cand)
+                if ref_func is not None:
                     children.append(resolve_thunk(ref_func))
 
     return callee_ids, children
@@ -326,6 +425,8 @@ def extract_functions(file_path, workspace_dir):
             function_manager = program.getFunctionManager()
             memory = program.getMemory()
             reference_manager = program.getReferenceManager()
+            # 32-bit x86 symbols carry a leading underscore (cdecl/stdcall).
+            strip_decoration = str(program.getLanguageID()).startswith("x86:LE:32")
             listing = program.getListing()
 
             # ------------------------------------------------------------------
@@ -365,7 +466,7 @@ def extract_functions(file_path, workspace_dir):
                         extra_items = json.load(fh)
                     for item in extra_items:
                         off = int(item["address"], 16)
-                        fn = function_manager.getFunctionAt(space.getAddress(off))
+                        fn = ensure_function_at(program, space.getAddress(off))
                         if fn is not None and off not in have:
                             roots.append(fn)
                             have.add(off)
@@ -392,6 +493,8 @@ def extract_functions(file_path, workspace_dir):
                 "non_exec": 0, "prefix": 0, "thunk_external": 0,
                 "decompile_failed": 0, "library_fn": 0
             }
+            # Names behind the counters, so skips can be audited.
+            skipped_names = {"non_exec_internal": [], "prefix": []}
 
             queue = deque(roots)
             visited_addrs = set()
@@ -413,12 +516,19 @@ def extract_functions(file_path, workspace_dir):
                 # Check executable section bounds
                 if memory_block is None or not memory_block.isExecute():
                     skip_counts["non_exec"] += 1
+                    # Imports live in the EXTERNAL space and are expected here.
+                    # A real function in a non-executable block is not
+                    # (packed/unpacked code, mis-sectioned data), so record it.
+                    if not function.isExternal() and memory_block is not None:
+                        skipped_names["non_exec_internal"].append(
+                            f"{function.getName()}@{entry_point}"
+                        )
                     continue
 
                 # ---- Walk first, filter second -------------------------------
                 func_id = make_function_id(function)
                 callee_ids, children = collect_children(
-                    function, function_manager, reference_manager, listing
+                    program, function, function_manager, reference_manager, listing
                 )
                 all_edges[func_id] = callee_ids
                 for child in children:
@@ -428,7 +538,7 @@ def extract_functions(file_path, workspace_dir):
 
                 clean_name = function.getName()
                 lower_name = clean_name.lower()
-                is_exception = any(exc in lower_name for exc in TARGET_EXCEPTIONS)
+                is_exception = normalize_name(clean_name) in TARGET_EXCEPTIONS
 
                 # External/Thunk routines
                 if not is_exception and (function.isExternal() or function.isThunk()):
@@ -437,8 +547,9 @@ def extract_functions(file_path, workspace_dir):
 
                 # Ignored runtime functions: not emitted, but their callees were
                 # already enqueued above, so the walk continues through them.
-                if not is_exception and is_ignored_runtime(lower_name):
+                if not is_exception and is_ignored_runtime(lower_name, strip_decoration):
                     skip_counts["prefix"] += 1
+                    skipped_names["prefix"].append(clean_name)
                     continue
 
                 results = decompiler.decompileFunction(function, 300, TaskMonitor.DUMMY)
@@ -508,3 +619,9 @@ def extract_functions(file_path, workspace_dir):
         f"{skip_counts['library_fn']} matched-library-function."
     )
     print(f"Call graph exported to {graph_path}")
+    print(f"Ignored-runtime functions: {sorted(skipped_names['prefix'])}")
+    if skipped_names["non_exec_internal"]:
+        print(
+            "Functions found in non-executable blocks (check these): "
+            f"{sorted(skipped_names['non_exec_internal'])}"
+        )
